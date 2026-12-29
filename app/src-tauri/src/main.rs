@@ -1,10 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod dash;
+mod sources;
+mod external;
 mod mpv;
 mod party;
 mod player;
 mod state;
+#[cfg(target_os = "macos")]
+mod video;
 
 use std::sync::Arc;
 
@@ -29,6 +34,10 @@ fn use_bundled_tools() {
     }
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
+    }
+    // Apps opened from Finder get a minimal PATH without Homebrew.
+    if cfg!(target_os = "macos") {
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(Into::into));
     }
     if let Ok(joined) = std::env::join_paths(dirs) {
         // SAFETY: called first thing in `main`, before any other thread exists.
@@ -153,6 +162,7 @@ fn main() {
             commands::episode_streams,
             commands::prepare_playback,
             commands::play,
+            commands::external_players,
             commands::player_control,
             commands::download_start,
             commands::downloads_list,
@@ -169,12 +179,20 @@ fn main() {
             commands::tv_playlists_get,
             commands::tv_playlists_set,
             commands::tv_channels,
+            commands::tv_check,
             commands::party_join,
             commands::party_leave,
             commands::party_status,
             commands::live_movies_schedule,
             commands::live_movies_prepare,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run the application");
+        .build(tauri::generate_context!())
+        .expect("failed to run the application")
+        .run(|app, event| {
+            // Quitting from the menu closes no window, and exiting while the video
+            // thread is still drawing can crash.
+            if cfg!(target_os = "macos") && matches!(event, tauri::RunEvent::Exit) {
+                app.state::<AppState>().stop_player();
+            }
+        });
 }

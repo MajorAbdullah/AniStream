@@ -59,7 +59,16 @@ export interface Download {
   status: string;
 }
 export interface Addon { manifest_url: string; name: string; version: string | null; enabled: boolean }
-export interface Channel { id: string; name: string; group: string; stream_url: string }
+export interface Channel {
+  id: string;
+  name: string;
+  logo: string;
+  group: string;
+  stream_url: string;
+  headers: [string, string][];
+  /** The playlist this entry came from. */
+  list: string;
+}
 export interface Metrics {
   trending: number | null;
   rating: number | null;
@@ -136,7 +145,8 @@ export const api = {
     stream_filename: string | null;
     start_seconds?: number | null;
     live?: { start: number; skew: number } | null;
-  }) => invoke<void>("play", { request }),
+  }) => invoke<void>("play", { request: { ...request, player: localStorage.getItem("player") } }),
+  externalPlayers: () => invoke<string[]>("external_players"),
   control: (action: string, value?: number) => invoke<void>("player_control", { action, value }),
   download: (args: {
     release: Release;
@@ -163,9 +173,10 @@ export const api = {
   playlists: () => invoke<string[]>("tv_playlists_get"),
   savePlaylists: (playlists: string[]) => invoke<void>("tv_playlists_set", { playlists }),
   channels: () => invoke<{ channels: Channel[]; failed: number }>("tv_channels"),
+  checkChannels: (links: { url: string; headers: [string, string][] }[]) => invoke<string[]>("tv_check", { links }),
   partyStatus: () => invoke<Party>("party_status"),
   partyJoin: (server: string, room: string, name: string) => invoke<void>("party_join", { server, room, name }),
   partyLeave: () => invoke<void>("party_leave"),
   liveSchedule: (count: number) => invoke<LiveSchedule>("live_movies_schedule", { count }),
-  livePrepare: () => invoke<LiveStream>("live_movies_prepare"),
+  livePrepare: (fallback: boolean) => invoke<LiveStream>("live_movies_prepare", { fallback }),
 };

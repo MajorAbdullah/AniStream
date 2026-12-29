@@ -151,6 +151,22 @@ impl M3UParser {
                 if let Some(idx) = find_extinf_title_comma(line) {
                     current_channel.name = line[idx + 1..].trim().to_string();
                 }
+            } else if let Some(option) = line.strip_prefix("#EXTVLCOPT:") {
+                if let Some((key, value)) = option.split_once('=') {
+                    let header = match key.trim() {
+                        "http-user-agent" => Some("User-Agent"),
+                        "http-referrer" => Some("Referer"),
+                        _ => None,
+                    };
+                    let value = value.trim();
+                    if let Some(header) = header
+                        && !value.is_empty()
+                    {
+                        current_channel
+                            .headers
+                            .push((header.to_string(), value.to_string()));
+                    }
+                }
             } else if !line.starts_with('#') {
                 current_channel.stream_url = line.to_string();
                 if current_channel.id.is_empty() {

@@ -18,8 +18,8 @@ export function clock(seconds: number) {
  * Starts whatever is on air, at the position the schedule says it has reached.
  * If a movie has just ended, this waits out the gap until the next one starts.
  */
-export async function joinLive(): Promise<LiveSlot> {
-  const { source, slot, skew_secs } = await api.livePrepare();
+export async function joinLive(fallback = false): Promise<LiveSlot> {
+  const { source, slot, skew_secs } = await api.livePrepare(fallback);
   let now = sharedNow(skew_secs);
   if (now < slot.start) {
     await sleep((slot.start - now) * 1000);

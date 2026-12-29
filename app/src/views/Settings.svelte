@@ -12,15 +12,38 @@
     ["youtube_enabled", "YouTube"],
   ] as const;
 
+  const names: Record<string, string> = { iina: "IINA", vlc: "VLC" };
+
   let config = $state<Config | null>(null);
+  let players = $state<string[]>([]);
+  let player = $state(localStorage.getItem("player") ?? "");
+
+  const choose = (value: string) => {
+    player = value;
+    localStorage.setItem("player", value);
+  };
 
   const save = () => api.saveConfig($state.snapshot(config) as Config);
 
-  onMount(async () => (config = await api.config()));
+  onMount(async () => {
+    [config, players] = await Promise.all([api.config(), api.externalPlayers()]);
+    // A player that has since been uninstalled falls back to the built-in one.
+    if (player && !players.includes(player)) choose("");
+  });
 </script>
 
 {#if config}
   <div class="settings">
+    <h2>Play videos in</h2>
+    <div class="row">
+      <select class="grow" value={player} onchange={(e) => choose(e.currentTarget.value)}>
+        <option value="">Built-in player</option>
+        {#each players as key}
+          <option value={key}>{names[key]}</option>
+        {/each}
+      </select>
+    </div>
+
     <h2>Providers</h2>
     <div class="card">
       {#each toggles as [key, label]}

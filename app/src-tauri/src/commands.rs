@@ -8,6 +8,7 @@ use moviebox_tui::engine::{catalog, downloads, playback, streams};
 use moviebox_tui::favorites::FavoriteItem;
 use moviebox_tui::history::WatchHistoryItem;
 use moviebox_tui::live_movies;
+use moviebox_tui::player::is_dash_url;
 use moviebox_tui::models::BrowseMetrics;
 use moviebox_tui::providers::addons::models::InstalledAddon;
 use moviebox_tui::providers::models::{
@@ -17,6 +18,7 @@ use moviebox_tui::providers::tv::{Channel, M3UParser};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
+use crate::external;
 use crate::player::{self, Media};
 use crate::state::AppState;
 
@@ -122,7 +124,7 @@ pub async fn episode_streams(
     .await
     .map_err(|e| e.user_message(provider))?;
     Ok(Streams {
-        releases: found.releases,
+        releases: crate::sources::describe(found.releases, is_series).await,
         blocked_addons: found.blocked_addons,
     })
 }
@@ -178,6 +180,14 @@ pub struct PlayRequest {
     /// Set when this is a scheduled showing that follows the shared clock.
     #[serde(default)]
     live: Option<player::Live>,
+    /// "iina" or "vlc" to use that app instead of the built-in player.
+    #[serde(default)]
+    player: Option<String>,
+}
+
+#[tauri::command]
+pub fn external_players() -> Vec<&'static str> {
+    external::available()
 }
 
 #[tauri::command]
@@ -208,7 +218,12 @@ pub async fn play(app: AppHandle, state: State<'_, AppState>, request: PlayReque
         None => None,
     };
 
-    let proxy = if playback::needs_proxy(&source) {
+    let external = external::parse(request.player.as_deref());
+    let use_proxy = match external {
+        Some(kind) => external::needs_proxy(kind, &source),
+        None => playback::needs_proxy(&source),
+    };
+    let proxy = if use_proxy {
         let (url, headers, height) = (
             source.url.clone(),
             source.headers.clone(),
@@ -235,6 +250,35 @@ pub async fn play(app: AppHandle, state: State<'_, AppState>, request: PlayReque
     });
 
     state.stop_player();
+    if let Some(kind) = external {
+        // The outside player reports nothing back, so only the start is recorded.
+        let resume = request.start_seconds.or_else(|| {
+            history.as_ref().and_then(|item| {
+                state
+                    .history()
+                    .get_item(
+                        &item.provider,
+                        &item.subject_id,
+                        item.season,
+                        item.episode,
+                        Some(&item.title),
+                    )
+                    .filter(|existing| existing.is_in_progress())
+                    .map(|existing| existing.progress_seconds)
+            })
+        });
+        let proxy = external::launch(kind, &source, subtitle.as_deref(), proxy, resume)?;
+        state.set_external_proxy(proxy);
+        if let Some(item) = &history {
+            state.history().record_start(item, resume.unwrap_or(0));
+        }
+        return Ok(());
+    }
+    // Give mpv the full timeline of a DASH stream up front. See `dash`.
+    let edit_list = match &proxy {
+        Some((url, _)) if cfg!(target_os = "macos") && is_dash_url(url) => edit_list(url).await,
+        _ => None,
+    };
     let window = match app.get_webview_window("player") {
         Some(window) => window,
         None => WebviewWindowBuilder::new(&app, "player", WebviewUrl::App("index.html".into()))
@@ -259,6 +303,7 @@ pub async fn play(app: AppHandle, state: State<'_, AppState>, request: PlayReque
             proxy,
             start_seconds: request.start_seconds,
             live: request.live,
+            edit_list,
         },
     )?;
     let previous = state
@@ -270,6 +315,28 @@ pub async fn play(app: AppHandle, state: State<'_, AppState>, request: PlayReque
         previous.stop();
     }
     Ok(())
+}
+
+/// Reads the manifest from the local proxy and lists its segments. `None`
+/// leaves mpv to open the manifest itself.
+async fn edit_list(url: &str) -> Option<String> {
+    let manifest = async {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?
+            .get(url)
+            .send()
+            .await?;
+        response.error_for_status()?.text().await
+    };
+    match manifest.await {
+        Ok(manifest) => crate::dash::edit_list(&manifest, url),
+        Err(err) => {
+            log::warn!("could not read the stream manifest: {err}");
+            None
+        }
+    }
 }
 
 #[tauri::command]
@@ -453,8 +520,16 @@ pub fn tv_playlists_set(playlists: Vec<String>) -> Result<()> {
 }
 
 #[derive(Serialize)]
+pub struct ListedChannel {
+    #[serde(flatten)]
+    channel: Channel,
+    /// The playlist this entry came from.
+    list: String,
+}
+
+#[derive(Serialize)]
 pub struct Channels {
-    channels: Vec<Channel>,
+    channels: Vec<ListedChannel>,
     failed: usize,
 }
 
@@ -467,9 +542,12 @@ pub async fn tv_channels() -> Channels {
             .await;
     let mut channels = Vec::new();
     let mut failed = 0;
-    for result in results {
+    for (list, result) in playlists.iter().zip(results) {
         match result {
-            Ok(found) => channels.extend(found),
+            Ok(found) => channels.extend(found.into_iter().map(|channel| ListedChannel {
+                channel,
+                list: list.clone(),
+            })),
             Err(err) => {
                 failed += 1;
                 log::warn!("tv playlist failed: {err}");
@@ -477,6 +555,12 @@ pub async fn tv_channels() -> Channels {
         }
     }
     Channels { channels, failed }
+}
+
+/// Returns the addresses that no server answers for.
+#[tauri::command]
+pub async fn tv_check(links: Vec<crate::sources::Link>) -> Vec<String> {
+    crate::sources::dead_links(links).await
 }
 
 #[tauri::command]
@@ -517,7 +601,7 @@ const LIVE_POOL_FRESH_OFFLINE: std::time::Duration = std::time::Duration::from_s
 
 const LIVE_MIN_REMAINING_SECS: u64 = 60;
 /// How many of the best releases of one source to try before moving on.
-const LIVE_RELEASE_ATTEMPTS: usize = 3;
+const LIVE_RELEASE_ATTEMPTS: usize = 5;
 
 static LIVE_POOL: std::sync::Mutex<Option<(std::time::Instant, live_movies::LoadedPool)>> =
     std::sync::Mutex::new(None);
@@ -580,7 +664,10 @@ pub struct LiveStream {
 /// The URL is signed per session, so it is resolved here at play time and
 /// never stored in the schedule.
 #[tauri::command]
-pub async fn live_movies_prepare(state: State<'_, AppState>) -> Result<LiveStream> {
+pub async fn live_movies_prepare(
+    state: State<'_, AppState>,
+    fallback: bool,
+) -> Result<LiveStream> {
     let loaded = live_pool().await?;
     let now = live_movies::corrected(live_movies::local_unix_now(), loaded.skew_secs);
     // Joining a movie with under a minute left is pointless: take the next one.
@@ -595,7 +682,9 @@ pub async fn live_movies_prepare(state: State<'_, AppState>) -> Result<LiveStrea
     // 4KHDHub carries the 1440p/2160p encodes; MovieBox stops at 1080p. Try
     // the better source first and fall back so a dead mirror never blocks playback.
     let mut source = None;
-    if let Some(fourk_id) = movie.fourk_id.as_deref()
+    // `fallback` is set after a 4KHDHub link passed its check and still failed.
+    if !fallback
+        && let Some(fourk_id) = movie.fourk_id.as_deref()
         && state.service.fourk_client.is_some()
     {
         match live_source(&state.service, ProviderKind::FourKHdHub, fourk_id).await {
@@ -642,14 +731,19 @@ async fn live_source(
     // the best few in order before giving up on this source.
     let sibling_ids = [id.to_string()];
     let mut failure = "No sources found.".to_string();
-    for release in live_movies::ranked_releases(&found.releases)
+    // Rank by what the files really hold, and leave out cut-down copies.
+    let mut releases = crate::sources::describe(found.releases, false).await;
+    if releases.iter().any(|r| !r.filename.starts_with("only ")) {
+        releases.retain(|r| !r.filename.starts_with("only "));
+    }
+    for release in live_movies::ranked_releases(&releases)
         .into_iter()
         .take(LIVE_RELEASE_ATTEMPTS)
     {
         match playback::prepare(
             service,
             release,
-            &found.releases,
+            &releases,
             playback::EpisodeRef {
                 subject_id: id,
                 sibling_ids: &sibling_ids,
@@ -659,7 +753,19 @@ async fn live_source(
         )
         .await
         {
-            Ok(prepared) => return Ok(prepared.source),
+            // Some mirrors answer "too many requests" or are gone: try the next.
+            Ok(prepared) => match crate::sources::reach(&prepared.source).await {
+                crate::sources::Reach::Ok => return Ok(prepared.source),
+                // The limit covers the whole server, so move to the other source.
+                crate::sources::Reach::Busy => {
+                    log::warn!("live movie: {provider:?} is rate limiting");
+                    return Err("The server for this movie is refusing requests for now.".into());
+                }
+                crate::sources::Reach::Gone => {
+                    log::warn!("live movie: {} is not responding", release.filename);
+                    failure = "The links for this movie are not responding.".to_string();
+                }
+            },
             Err(error) => {
                 log::warn!("live movie: {} failed: {error:?}", release.filename);
                 failure = error.user_message(provider);

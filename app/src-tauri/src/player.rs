@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use moviebox_tui::engine::party::{Snapshot, Title};
 use moviebox_tui::history::WatchHistoryItem;
 use moviebox_tui::providers::models::PlaybackSource;
+#[cfg(not(target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -28,6 +29,8 @@ pub struct Live {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PlayerState {
     pub live: Option<Live>,
+    /// A live TV channel, which has no timeline to show.
+    pub channel: bool,
     pub title: String,
     pub position: f64,
     pub duration: f64,
@@ -42,6 +45,9 @@ pub struct PlayerState {
 }
 
 pub struct Session {
+    /// Dropped before mpv, which must outlive it.
+    #[cfg(target_os = "macos")]
+    _video: crate::video::Video,
     mpv: Arc<Mpv>,
     /// What a watch party can follow. None for live TV.
     title: Option<Title>,
@@ -106,13 +112,15 @@ pub struct Media {
     pub start_seconds: Option<u64>,
     /// Set for a scheduled showing.
     pub live: Option<Live>,
+    /// Played instead of the address when set, for DASH streams on macOS.
+    pub edit_list: Option<String>,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn window_id(window: &tauri::WebviewWindow) -> Result<i64, String> {
     let handle = window.window_handle().map_err(|e| e.to_string())?;
     match handle.as_raw() {
         RawWindowHandle::Win32(h) => Ok(h.hwnd.get() as i64),
-        RawWindowHandle::AppKit(h) => Ok(h.ns_view.as_ptr() as i64),
         RawWindowHandle::Xlib(h) => Ok(h.window as i64),
         _ => Err("Embedded playback is not supported on this window system.".into()),
     }
@@ -146,13 +154,19 @@ pub fn start(
         .map_or_else(|| media.source.url.clone(), |(url, _)| url.clone());
 
     let mut options: Vec<(&str, String)> = vec![
-        ("wid", window_id(window)?.to_string()),
+        ("keep-open", "yes".into()),
         ("input-default-bindings", "no".into()),
         ("input-vo-keyboard", "no".into()),
         ("osc", "no".into()),
-        ("keep-open", "yes".into()),
-        ("force-window", "yes".into()),
     ];
+    // macOS has no `wid` embedding, so there we draw the frames ourselves.
+    #[cfg(target_os = "macos")]
+    options.push(("vo", "libmpv".into()));
+    #[cfg(not(target_os = "macos"))]
+    options.extend([
+        ("wid", window_id(window)?.to_string()),
+        ("force-window", "yes".into()),
+    ]);
     // Many releases carry several dubs and start on the first one, so ask for English.
     if media.live.is_some() {
         options.push(("alang", "eng,en".into()));
@@ -180,7 +194,9 @@ pub fn start(
     for field in header_fields {
         mpv.command(&["change-list", "http-header-fields", "append", &field])?;
     }
-    mpv.command(&["loadfile", &url])?;
+    #[cfg(target_os = "macos")]
+    let video = crate::video::Video::start(window, mpv.clone())?;
+    mpv.command(&["loadfile", media.edit_list.as_deref().unwrap_or(&url)])?;
 
     if let Some(item) = &media.history {
         app.state::<AppState>()
@@ -207,6 +223,8 @@ pub fn start(
     };
 
     Ok(Session {
+        #[cfg(target_os = "macos")]
+        _video: video,
         mpv,
         title: party,
         stop,
@@ -217,16 +235,51 @@ pub fn start(
 fn run(app: &AppHandle, mpv: &Mpv, stop: &AtomicBool, media: &Media) {
     let mut subtitle = media.subtitle.as_ref();
     let mut error = None;
+    let channel = media.history.is_none() && media.live.is_none();
+    let mut retried = media
+        .source
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"));
+    // The last HTTP status a server refused with.
+    let mut refused: Option<String> = None;
     let mut last_saved = Instant::now();
     let mut was_paused = false;
     let mut progress = (0.0, 0.0);
+    // mpv only keeps the display on for windows of its own.
+    #[cfg(target_os = "macos")]
+    let mut awake = None;
 
     while !stop.load(Ordering::SeqCst) {
         match mpv.wait_event(0.25) {
             Event::Shutdown => break,
+            Event::Log(line) => {
+                if let Some((_, status)) = line.split_once("HTTP error ") {
+                    refused = Some(status.chars().take_while(char::is_ascii_digit).collect());
+                }
+                // Signed addresses carry their key after the question mark.
+                log::warn!("mpv: {}", line.split('?').next().unwrap_or_default());
+            }
             Event::Failed(message) => {
                 log::error!("playback failed: {message}");
-                error = Some(format!("Could not play this stream ({message})."));
+                if channel && !retried {
+                    retried = true;
+                    let url = media
+                        .proxy
+                        .as_ref()
+                        .map_or(&media.source.url, |(url, _)| url);
+                    let _ = mpv.set("user-agent", crate::sources::BROWSER_AGENT);
+                    let _ = mpv.command(&["loadfile", url]);
+                } else if channel {
+                    error = Some(match &refused {
+                        Some(status) => format!(
+                            "This channel is not available: its server answered {status}. Try another one."
+                        ),
+                        None => "This channel is not responding. Try another one.".to_string(),
+                    });
+                } else {
+                    error = Some(format!("Could not play this stream ({message})."));
+                }
             }
             Event::None => {}
         }
@@ -235,6 +288,8 @@ fn run(app: &AppHandle, mpv: &Mpv, stop: &AtomicBool, media: &Media) {
         let flag = |name: &str| mpv.get(name).as_deref() == Some("yes");
         let state = PlayerState {
             live: media.live,
+            // Only live TV is played without a history entry.
+            channel,
             title: media.title.clone(),
             position: number("time-pos").unwrap_or(0.0),
             duration: number("duration").unwrap_or(0.0),
@@ -243,7 +298,13 @@ fn run(app: &AppHandle, mpv: &Mpv, stop: &AtomicBool, media: &Media) {
             buffering: flag("paused-for-cache"),
             ended: flag("eof-reached"),
             volume: number("volume").unwrap_or(100.0),
-            height: number("height").unwrap_or(0.0) as u32,
+            height: match number("height") {
+                Some(height) => crate::sources::class(
+                    number("width").unwrap_or(0.0) as u64,
+                    height as u64,
+                ) as u32,
+                None => 0,
+            },
             tracks: mpv
                 .get("track-list")
                 .and_then(|json| serde_json::from_str(&json).ok())
@@ -257,6 +318,13 @@ fn run(app: &AppHandle, mpv: &Mpv, stop: &AtomicBool, media: &Media) {
             && let Err(err) = mpv.command(&["sub-add", &path.to_string_lossy(), "select"])
         {
             log::warn!("could not load subtitle: {err}");
+        }
+
+        #[cfg(target_os = "macos")]
+        if state.paused || state.ended || state.position == 0.0 {
+            awake = None;
+        } else {
+            awake.get_or_insert_with(crate::video::Awake::new);
         }
 
         if state.position > 0.0 {

@@ -8,6 +8,7 @@
   interface Track { id: number; type: "video" | "audio" | "sub"; lang?: string; title?: string; selected: boolean }
   interface PlayerState {
     live: { start: number; skew: number } | null;
+    channel: boolean;
     title: string;
     height: number;
     position: number;
@@ -51,6 +52,8 @@
     if (!live || !player?.duration) return 0;
     return sharedNow(live.skew) - live.start - player.position;
   });
+  // A channel has only a sliding window of the broadcast, so no timeline.
+  const channel = $derived(player?.channel ?? false);
   const atLive = $derived(Math.abs(behind) <= 10);
   let caughtUp = "";
   // The showing we already moved on from, so a late "ended" event cannot advance twice.
@@ -75,7 +78,18 @@
     }
   }
 
+  // The showing already switched to its second source, so it cannot loop.
+  let fellBack = "";
+
+  $effect(() => {
+    if (!live || !player?.error || fellBack === String(live.start)) return;
+    fellBack = String(live.start);
+    advanceError = "";
+    joinLive(true).catch((e) => (advanceError = String(e)));
+  });
+
   function retry() {
+    fellBack = "";
     advancedFrom = "";
     advanceError = "";
   }
@@ -94,10 +108,10 @@
   const percent = (value: number) => (player?.duration ? Math.min(100, (value / player.duration) * 100) : 0);
 
   const fullscreen = async () => window_.setFullscreen(!(await window_.isFullscreen()));
-  // Cropped widescreen video is shorter than its class, hence the margins.
+  // The height is already rounded to the usual class, as in the source list.
   const quality = $derived.by(() => {
     const h = player?.height ?? 0;
-    return !h ? "" : h > 1440 ? "4K" : h > 1080 ? "2K" : h > 720 ? "HD" : `${h}p`;
+    return !h ? "" : h >= 2160 ? "4K" : `${h}p`;
   });
 
   function pick(action: "audio" | "subtitle", id?: number) {
@@ -111,8 +125,8 @@
     if (event.target instanceof HTMLSelectElement) return;
     const actions: Record<string, () => unknown> = {
       " ": () => api.control("toggle_pause"),
-      ArrowLeft: () => !live && api.control("seek_by", -10),
-      ArrowRight: () => !live && api.control("seek_by", 10),
+      ArrowLeft: () => !live && !channel && api.control("seek_by", -10),
+      ArrowRight: () => !live && !channel && api.control("seek_by", 10),
       ArrowUp: () => api.control("volume", Math.min(130, (player?.volume ?? 100) + 5)),
       ArrowDown: () => api.control("volume", Math.max(0, (player?.volume ?? 100) - 5)),
       m: () => api.control("toggle_mute"),
@@ -149,7 +163,7 @@
       </span>
     {:else if player?.error}
       <span class="badge error">{player.error}</span>
-    {:else if !player || player.buffering || !player.duration}
+    {:else if !player || player.buffering || (channel ? !player.height : !player.duration)}
       <span class="spinner" aria-label="Buffering"></span>
     {/if}
   </button>
@@ -163,6 +177,7 @@
 
     <div class="controls fade">
       <div class="title truncate">{player.title}</div>
+      {#if !channel}
       <div class="timeline">
         <input
           class="seek"
@@ -179,11 +194,14 @@
         />
         <span class="time">{time(player.position)} / {time(player.duration)}</span>
       </div>
+      {/if}
       <div class="bar">
         <button class="primary play" aria-label={player.paused || player.ended ? "Play" : "Pause"} onclick={() => api.control("toggle_pause")}>
           <Icon name={player.paused || player.ended ? "play" : "pause"} size={22} filled={player.paused || player.ended} />
         </button>
-        {#if live}
+        {#if channel}
+          <span class="onair">LIVE</span>
+        {:else if live}
           {#if atLive}
             <span class="onair" title="You are watching live">LIVE</span>
           {:else}

@@ -7,4 +7,7 @@ pub struct Channel {
     pub logo: String,
     pub group: String,
     pub stream_url: String,
+    /// Request headers the stream needs, from `#EXTVLCOPT` lines.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
 }

@@ -1,3 +1,4 @@
+use std::process::Child;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use moviebox_tui::engine::downloads::DownloadManager;
@@ -15,6 +16,8 @@ pub struct AppState {
     favorites: Mutex<FavoritesManager>,
     /// Held across player start and stop so that only one instance exists.
     pub player: Mutex<Option<Session>>,
+    /// Stream proxy serving an external player.
+    external_proxy: Mutex<Option<Child>>,
     party: Mutex<Party>,
 }
 
@@ -32,6 +35,7 @@ impl AppState {
             history: Mutex::new(history),
             favorites: Mutex::new(FavoritesManager::new()),
             player: Mutex::new(None),
+            external_proxy: Mutex::default(),
             party: Mutex::default(),
         }
     }
@@ -48,7 +52,16 @@ impl AppState {
         lock(&self.party)
     }
 
+    /// Replaces the external player's proxy, ending the previous one.
+    pub fn set_external_proxy(&self, proxy: Option<Child>) {
+        if let Some(mut old) = std::mem::replace(&mut *lock(&self.external_proxy), proxy) {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+    }
+
     pub fn stop_player(&self) {
+        self.set_external_proxy(None);
         if let Some(session) = lock(&self.player).take() {
             session.stop();
         }

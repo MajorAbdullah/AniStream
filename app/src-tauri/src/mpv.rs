@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use libloading::Library;
 
 const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_LOG_MESSAGE: c_int = 2;
 const EVENT_END_FILE: c_int = 7;
 const END_FILE_REASON_ERROR: c_int = 4;
 
@@ -23,6 +24,13 @@ struct RawEndFile {
     error: c_int,
 }
 
+#[repr(C)]
+struct RawLog {
+    prefix: *const c_char,
+    level: *const c_char,
+    text: *const c_char,
+}
+
 type Handle = *mut c_void;
 
 #[derive(Clone, Copy)]
@@ -37,12 +45,15 @@ struct Api {
     command: unsafe extern "C" fn(Handle, *const *const c_char) -> c_int,
     wait_event: unsafe extern "C" fn(Handle, f64) -> *mut RawEvent,
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    request_log_messages: unsafe extern "C" fn(Handle, *const c_char) -> c_int,
 }
 
 pub enum Event {
     None,
     Shutdown,
     Failed(String),
+    /// An error line from mpv's own log.
+    Log(String),
 }
 
 /// One mpv instance. libmpv is thread-safe, except that `wait_event` must only be
@@ -80,6 +91,9 @@ fn load_library() -> Result<Library, String> {
     }
     if cfg!(debug_assertions) {
         dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib"));
+    }
+    if cfg!(target_os = "macos") {
+        dirs.extend(["/opt/homebrew/lib", "/usr/local/lib"].map(PathBuf::from));
     }
     for dir in dirs {
         candidates.extend(LIBRARY_NAMES.iter().map(|name| dir.join(name)));
@@ -125,6 +139,7 @@ impl Mpv {
                 command: symbol!("mpv_command"),
                 wait_event: symbol!("mpv_wait_event"),
                 error_string: symbol!("mpv_error_string"),
+                request_log_messages: symbol!("mpv_request_log_messages"),
             }
         };
         // SAFETY: plain constructor; null is checked below.
@@ -150,10 +165,30 @@ impl Mpv {
         if code < 0 {
             return Err(format!("mpv failed to start: {}", mpv.error(code)));
         }
+        // SAFETY: valid handle and a NUL-terminated string.
+        unsafe { (api.request_log_messages)(handle, c"error".as_ptr()) };
         Ok(mpv)
     }
 
-    fn error(&self, code: c_int) -> String {
+    /// The raw handle, for the render API.
+    #[cfg(target_os = "macos")]
+    pub fn handle(&self) -> *mut c_void {
+        self.handle
+    }
+
+    /// Looks up another libmpv function.
+    ///
+    /// # Safety
+    /// `T` must be the function's type, and the result must not outlive `self`.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn symbol<T: Copy>(&self, name: &str) -> Result<T, String> {
+        // SAFETY: upheld by the caller.
+        unsafe { self._library.get::<T>(cstring(name)?.as_bytes_with_nul()) }
+            .map(|symbol| *symbol)
+            .map_err(|e| format!("libmpv is missing {name}: {e}"))
+    }
+
+    pub fn error(&self, code: c_int) -> String {
         // SAFETY: mpv returns a static string for any code.
         unsafe { CStr::from_ptr((self.api.error_string)(code)) }
             .to_string_lossy()
@@ -210,6 +245,10 @@ impl Mpv {
             let event = &*(self.api.wait_event)(self.handle, timeout_seconds);
             match event.event_id {
                 EVENT_SHUTDOWN => Event::Shutdown,
+                EVENT_LOG_MESSAGE if !event.data.is_null() => {
+                    let log = &*event.data.cast::<RawLog>();
+                    Event::Log(CStr::from_ptr(log.text).to_string_lossy().trim().to_string())
+                }
                 EVENT_END_FILE if !event.data.is_null() => {
                     let end = &*event.data.cast::<RawEndFile>();
                     if end.reason == END_FILE_REASON_ERROR {
