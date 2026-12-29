@@ -1,6 +1,5 @@
 //! Episode stream lookup: cache, per-provider dispatch, merge and sort.
 
-use crate::providers::ReleaseProvider;
 use crate::providers::addons::models::InstalledAddon;
 use crate::providers::models::{ProviderError, ProviderKind, Release};
 use crate::service::MovieBoxService;
@@ -57,49 +56,16 @@ pub async fn episode_streams(
                     "No stream addons enabled. Install one from the Addons page.".into(),
                 ));
             }
-            let (releases, blocked) = crate::providers::addons::aggregate_streams(
-                &service.addon_client,
-                addons,
-                subject_id,
-                season,
-                episode,
-                is_series,
-            )
-            .await;
+            let (releases, blocked) = service
+                .aggregate_addon_streams(addons, subject_id, season, episode, is_series)
+                .await
+                .map_err(ProviderError::Unavailable)?;
             blocked_addons = blocked;
             releases
         }
-        ProviderKind::FourKHdHub => match service.fourk_client.as_ref() {
-            Some(client) => client.episode_streams(subject_id, season, episode).await?,
-            None => {
-                return Err(ProviderError::Unavailable(
-                    "4KHDHub provider is unavailable".into(),
-                ));
-            }
-        },
-        ProviderKind::YouTube => crate::providers::youtube::releases(subject_id).await?,
-        ProviderKind::Dramachi => {
-            service
-                .dramachi_client
-                .episode_streams(subject_id, season, episode)
-                .await?
-        }
-        ProviderKind::BdixCircleFtp => {
-            service
-                .circleftp_client
-                .episode_streams(subject_id, season, episode)
-                .await?
-        }
-        ProviderKind::BdixDhakaFlix => {
-            service
-                .dhakaflix_client
-                .episode_streams(subject_id, season, episode)
-                .await?
-        }
         _ => {
             service
-                .client
-                .episode_streams(subject_id, season, episode)
+                .episode_streams(provider, subject_id, season, episode)
                 .await?
         }
     };

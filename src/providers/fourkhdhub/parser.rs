@@ -177,7 +177,7 @@ pub fn parse_releases(
         if filename.is_empty() || is_archive(&filename) {
             continue;
         }
-        let parsed_episode = parse_season_episode(&filename);
+        let parsed_episode = crate::providers::models::parse_season_episode(&filename);
         if season > 0 && parsed_episode != Some((season, episode)) {
             continue;
         }
@@ -189,16 +189,27 @@ pub fn parse_releases(
                     return None;
                 }
                 let label = text_of(Some(link)).unwrap_or_else(|| "Source".into());
+                if is_noise_release_mirror(href, &label) {
+                    return None;
+                }
+                let resolver_host = Url::parse(href)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                    .unwrap_or_default();
+                let is_known_resolver = ["hubcloud", "hubdrive", "greenmotors", "greenmountmotors"]
+                    .iter()
+                    .any(|brand| {
+                        super::hubcloud::host_matches_brand(&resolver_host, brand)
+                            || resolver_host.starts_with(&format!("{brand}."))
+                    });
                 Some(SourceMirror {
                     label,
                     resolver_url: href.to_string(),
                     headers: Vec::new(),
-                    direct_file: !href.contains("hubcloud.")
-                        && !href.contains("hubdrive.")
-                        && !href.contains("greenmotors.")
-                        && !href.contains("greenmountmotors."),
+                    direct_file: !is_known_resolver,
                 })
             })
+            .take(12)
             .collect::<Vec<_>>();
         if mirrors.is_empty() {
             continue;
@@ -211,7 +222,7 @@ pub fn parse_releases(
         let release = grouped.entry(key).or_insert_with(|| Release {
             provider: ProviderKind::FourKHdHub,
             quality: detect_quality(&filename),
-            codec: detect_codec(&filename),
+            codec: crate::providers::bdix::common::detect_codec(&filename),
             language: detect_language(&filename).or_else(|| page_language.clone()),
             size_bytes: size_text
                 .as_deref()
@@ -248,7 +259,8 @@ fn parse_seasons(document: &Html) -> Result<Vec<Season>, FourKHdHubError> {
     let mut seasons: BTreeMap<usize, BTreeMap<usize, Episode>> = BTreeMap::new();
     for node in document.select(item) {
         let filename = text_of(node.select(title).next()).unwrap_or_default();
-        let Some((season, episode)) = parse_season_episode(&filename) else {
+        let Some((season, episode)) = crate::providers::models::parse_season_episode(&filename)
+        else {
             continue;
         };
         seasons
@@ -350,41 +362,6 @@ fn parse_season_count(value: &str) -> Option<usize> {
         .max()
 }
 
-fn parse_season_episode(value: &str) -> Option<(usize, usize)> {
-    let upper = value.to_ascii_uppercase();
-    let bytes = upper.as_bytes();
-    for index in 0..bytes.len().saturating_sub(4) {
-        if bytes[index] != b'S' {
-            continue;
-        }
-        let Some(season_end) = bytes[index + 1..]
-            .iter()
-            .position(|byte| !byte.is_ascii_digit())
-            .map(|offset| index + 1 + offset)
-        else {
-            continue;
-        };
-        if season_end == index + 1 || bytes.get(season_end) != Some(&b'E') {
-            continue;
-        }
-        let episode_end = bytes[season_end + 1..]
-            .iter()
-            .position(|byte| !byte.is_ascii_digit())
-            .map(|offset| season_end + 1 + offset)
-            .unwrap_or(bytes.len());
-        if episode_end == season_end + 1 {
-            continue;
-        }
-        if let (Ok(season), Ok(episode)) = (
-            upper[index + 1..season_end].parse(),
-            upper[season_end + 1..episode_end].parse(),
-        ) {
-            return Some((season, episode));
-        }
-    }
-    None
-}
-
 fn detect_quality(value: &str) -> Option<String> {
     // The site tags every file "4kHdHub", which says nothing about resolution.
     let lower = value.to_ascii_lowercase().replace("4khdhub", " ");
@@ -416,23 +393,6 @@ fn detect_quality(value: &str) -> Option<String> {
         Some("720p".to_string())
     } else if has("sd") {
         Some("480p".to_string())
-    } else {
-        None
-    }
-}
-
-fn detect_codec(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-    if lower.contains("av1") {
-        Some("AV1".into())
-    } else if lower.contains("h.265") || lower.contains("h265") || lower.contains("x265") {
-        Some("H.265".into())
-    } else if lower.contains("hevc") {
-        Some("HEVC".into())
-    } else if lower.contains("h.264") || lower.contains("h264") || lower.contains("x264") {
-        Some("H.264".into())
-    } else if lower.contains("remux") {
-        Some("REMUX".into())
     } else {
         None
     }
@@ -549,8 +509,43 @@ fn normalize_language_label(value: &str) -> Option<String> {
 }
 
 fn is_archive(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    lower.ends_with(".zip") || lower.contains("complete season") || lower.contains("season pack")
+    let lower = value.trim().to_ascii_lowercase();
+    let path_part = lower.split(['?', '#']).next().unwrap_or(&lower);
+    let spaced = lower.replace(['.', '_', '-'], " ");
+    [
+        ".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tgz", ".gz", ".iso",
+    ]
+    .iter()
+    .any(|ext| path_part.ends_with(ext))
+        || spaced.contains("complete season")
+        || spaced.contains("season pack")
+}
+
+fn is_noise_release_mirror(href: &str, label: &str) -> bool {
+    if is_archive(href) {
+        return true;
+    }
+    let lower_label = label.to_ascii_lowercase();
+    if ["how to download", "watch tutorial", "telegram", "trailer"]
+        .iter()
+        .any(|tok| lower_label.contains(tok))
+    {
+        return true;
+    }
+    let Ok(url) = Url::parse(href) else {
+        return true;
+    };
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    host == "t.me"
+        || host.ends_with(".t.me")
+        || host.contains("telegram.")
+        || path.contains("/tg/")
+        || path.contains("/drive/zd/")
 }
 
 fn normalize_filename(value: &str) -> String {
@@ -662,5 +657,24 @@ mod tests {
         // "DS4K" alone is a downscale, not a 4K file.
         assert_eq!(detect_quality("Movie.DS4K.BluRay"), None);
         assert_eq!(detect_quality("Movie.HDR.WEB-DL"), None);
+    }
+
+    #[test]
+    fn filters_archives_and_noise_release_mirrors() {
+        assert!(super::is_archive("Show.S01.Complete.Season.Pack"));
+        assert!(super::is_archive("Movie.2025.1080p.rar"));
+        assert!(super::is_archive("https://cdn.example.com/pack.7z?dl=1"));
+        assert!(super::is_noise_release_mirror(
+            "https://t.me/channel_bot",
+            "Telegram"
+        ));
+        assert!(super::is_noise_release_mirror(
+            "https://hubcloud.mov/drive/zd/abc",
+            "Download [TBOX Server]"
+        ));
+        assert!(!super::is_noise_release_mirror(
+            "https://greenmotors.club/?id=abc",
+            "Download HubCloud"
+        ));
     }
 }

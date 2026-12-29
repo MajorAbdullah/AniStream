@@ -15,6 +15,36 @@ use crate::providers::models::{
 const TIMEOUT: Duration = Duration::from_secs(60);
 const RESULTS: usize = 40;
 
+/// Lets the service look YouTube up like any other provider.
+pub struct YouTubeProvider;
+
+impl crate::providers::Provider for YouTubeProvider {
+    fn id(&self) -> ProviderKind {
+        ProviderKind::YouTube
+    }
+
+    async fn search<'a>(
+        &'a self,
+        query: &'a str,
+        page: usize,
+    ) -> Result<Vec<CatalogItem>, ProviderError> {
+        search(query, page).await
+    }
+
+    async fn details<'a>(&'a self, id: &'a str) -> Result<MediaDetails, ProviderError> {
+        details(id).await
+    }
+
+    async fn episode_streams<'a>(
+        &'a self,
+        id: &'a str,
+        _season: usize,
+        _episode: usize,
+    ) -> Result<Vec<Release>, ProviderError> {
+        releases(id).await
+    }
+}
+
 pub fn is_youtube_url(url: &str) -> bool {
     url.starts_with("https://www.youtube.com/watch?")
 }

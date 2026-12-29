@@ -378,7 +378,10 @@ pub async fn download_start(state: State<'_, AppState>, args: DownloadArgs) -> R
         client
             .resolve_release(&release, ResolutionIntent::Download)
             .await
-            .map_err(|e| e.user_message())?
+            .map_err(|e| {
+                moviebox_tui::providers::models::ProviderError::from(e)
+                    .user_message(release.provider)
+            })?
     } else {
         let mirror = release
             .mirrors

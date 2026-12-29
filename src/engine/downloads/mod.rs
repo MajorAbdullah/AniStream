@@ -301,7 +301,7 @@ impl DownloadManager {
             None => extension.to_string(),
         });
 
-        let mut builder = self.service.http_client.get(url);
+        let mut builder = self.service.http_client().get(url);
         let referer_host = request
             .headers
             .iter()
@@ -350,7 +350,7 @@ impl DownloadManager {
         }
         builder.default_headers(map).build().unwrap_or_else(|err| {
             log::warn!("failed to build download client ({err}), using default");
-            self.service.http_client.clone()
+            self.service.http_client().clone()
         })
     }
 

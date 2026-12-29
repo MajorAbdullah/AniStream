@@ -52,12 +52,11 @@ fn run_proxy_if_requested() -> bool {
         return false;
     };
     let arg = |offset: usize| args.get(pos + offset).cloned().unwrap_or_default();
-    let headers: Vec<(String, String)> = serde_json::from_str(&arg(2)).unwrap_or_default();
-    let subtitle = Some(arg(3)).filter(|s| !s.is_empty());
-    let max_height = arg(4).parse().ok().filter(|&h| h > 0);
+    // Request headers arrive on stdin, so they never show in the process list.
+    let subtitle = Some(arg(2)).filter(|s| !s.is_empty());
+    let max_height = arg(3).parse().ok().filter(|&h| h > 0);
     tauri::async_runtime::block_on(moviebox_tui::proxy::run_sidecar(
         arg(1),
-        headers,
         subtitle,
         max_height,
     ));

@@ -9,6 +9,7 @@ mod addons;
 mod download;
 mod favorites;
 mod keyboard;
+mod mode;
 mod mouse;
 mod navigation;
 mod playback;
@@ -16,7 +17,6 @@ mod requests;
 mod run;
 mod search;
 mod system;
-mod tv;
 
 #[derive(Default)]
 pub struct RequestTaskHandles {
@@ -26,135 +26,61 @@ pub struct RequestTaskHandles {
     pub suggest: Option<tokio::task::JoinHandle<()>>,
     pub homepage: Option<tokio::task::JoinHandle<()>>,
     pub download: Option<tokio::task::JoinHandle<()>>,
-    pub stream_pool_init: Option<tokio::task::JoinHandle<()>>,
     pub episode_prefetch: Option<tokio::task::JoinHandle<()>>,
     pub playback_resolve: Option<tokio::task::JoinHandle<()>>,
+    pub preview: Option<tokio::task::JoinHandle<()>>,
+}
+
+macro_rules! task_slot_methods {
+    ($(($field:ident, $cancel:ident, $spawn:ident)),+ $(,)?) => {
+        $(
+            pub fn $cancel(&mut self) {
+                if let Some(h) = self.$field.take() {
+                    h.abort();
+                }
+            }
+
+            pub fn $spawn<F>(&mut self, future: F)
+            where
+                F: Future<Output = ()> + Send + 'static,
+            {
+                self.$cancel();
+                self.$field = Some(tokio::spawn(future));
+            }
+        )+
+    };
 }
 
 impl RequestTaskHandles {
-    pub fn cancel_search(&mut self) {
-        if let Some(h) = self.search.take() {
-            h.abort();
-        }
-    }
+    task_slot_methods!(
+        (search, cancel_search, spawn_search),
+        (details, cancel_details, spawn_details),
+        (streams, cancel_streams, spawn_streams),
+        (suggest, cancel_suggest, spawn_suggest),
+        (homepage, cancel_homepage, spawn_homepage),
+        (download, cancel_download, spawn_download),
+        (
+            episode_prefetch,
+            cancel_episode_prefetch,
+            spawn_episode_prefetch
+        ),
+        (
+            playback_resolve,
+            cancel_playback_resolve,
+            spawn_playback_resolve
+        ),
+        (preview, cancel_preview, spawn_preview),
+    );
 
-    pub fn cancel_details(&mut self) {
-        if let Some(h) = self.details.take() {
-            h.abort();
-        }
-    }
-
-    pub fn cancel_streams(&mut self) {
-        if let Some(h) = self.streams.take() {
-            h.abort();
-        }
-    }
-
-    pub fn cancel_suggest(&mut self) {
-        if let Some(h) = self.suggest.take() {
-            h.abort();
-        }
-    }
-
-    pub fn cancel_homepage(&mut self) {
-        if let Some(h) = self.homepage.take() {
-            h.abort();
-        }
-    }
-    pub fn cancel_download(&mut self) {
-        if let Some(h) = self.download.take() {
-            h.abort();
-        }
-    }
-
-    pub fn cancel_stream_pool_init(&mut self) {
-        if let Some(h) = self.stream_pool_init.take() {
-            h.abort();
-        }
-    }
-
-    pub fn cancel_episode_prefetch(&mut self) {
-        if let Some(h) = self.episode_prefetch.take() {
-            h.abort();
-        }
-    }
-
-    pub fn cancel_playback_resolve(&mut self) {
-        if let Some(h) = self.playback_resolve.take() {
-            h.abort();
-        }
-    }
-
-    pub fn spawn_search<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
+    pub fn cancel_all_but_download(&mut self) {
         self.cancel_search();
-        self.search = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_details<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
         self.cancel_details();
-        self.details = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_streams<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
         self.cancel_streams();
-        self.streams = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_suggest<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
         self.cancel_suggest();
-        self.suggest = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_homepage<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
         self.cancel_homepage();
-        self.homepage = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_download<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.cancel_download();
-        self.download = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_stream_pool_init<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.cancel_stream_pool_init();
-        self.stream_pool_init = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_episode_prefetch<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
         self.cancel_episode_prefetch();
-        self.episode_prefetch = Some(tokio::spawn(future));
-    }
-
-    pub fn spawn_playback_resolve<F>(&mut self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
         self.cancel_playback_resolve();
-        self.playback_resolve = Some(tokio::spawn(future));
+        self.cancel_preview();
     }
 
     pub fn cancel_all(&mut self) {
@@ -164,9 +90,50 @@ impl RequestTaskHandles {
         self.cancel_suggest();
         self.cancel_homepage();
         self.cancel_download();
-        self.cancel_stream_pool_init();
         self.cancel_episode_prefetch();
         self.cancel_playback_resolve();
+        self.cancel_preview();
+    }
+}
+
+#[derive(Default)]
+struct PersistSlot {
+    lock: std::sync::Arc<std::sync::Mutex<()>>,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl PersistSlot {
+    fn schedule<F>(&self, work: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if tokio::runtime::Handle::try_current().is_err() {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            work();
+            return;
+        }
+        let lock = std::sync::Arc::clone(&self.lock);
+        let previous = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let handle = tokio::spawn(async move {
+            if let Some(prev) = previous {
+                let _ = prev.await;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                work();
+            })
+            .await;
+        });
+        if let Ok(mut guard) = self.task.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    async fn flush(&self) {
+        let handle = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
     }
 }
 
@@ -177,6 +144,9 @@ pub struct App {
     action_sender: mpsc::UnboundedSender<Action>,
     action_receiver: mpsc::UnboundedReceiver<Action>,
     request_tasks: RequestTaskHandles,
+    config_persist: PersistSlot,
+    history_persist: PersistSlot,
+    favorites_persist: PersistSlot,
 }
 
 impl Default for App {
@@ -187,6 +157,10 @@ impl Default for App {
 
 impl App {
     pub fn new() -> Self {
+        Self::with_service(std::sync::Arc::new(crate::service::MovieBoxService::new()))
+    }
+
+    pub fn with_service(service: std::sync::Arc<crate::service::MovieBoxService>) -> Self {
         let (action_sender, action_receiver) = mpsc::unbounded_channel();
         let mut state = AppState::default();
 
@@ -267,8 +241,7 @@ impl App {
             }
         };
 
-        let service = std::sync::Arc::new(crate::service::MovieBoxService::new());
-        if service.fourk_client.is_none() {
+        if !service.has_provider(crate::providers::ProviderKind::FourKHdHub) {
             log::warn!("4KHDHub client unavailable; provider will be disabled");
         }
 
@@ -279,12 +252,14 @@ impl App {
             action_sender,
             action_receiver,
             request_tasks: RequestTaskHandles::default(),
+            config_persist: PersistSlot::default(),
+            history_persist: PersistSlot::default(),
+            favorites_persist: PersistSlot::default(),
         };
         if app.state.is_tv_mode {
             app.load_tv_playlists_from_config();
             app.reload_tv_playlists();
         }
-        app.load_installed_addons_from_config();
         if provider_was_sanitized {
             app.persist_config();
         }
@@ -311,6 +286,18 @@ impl App {
             && context.generation == self.state.provider_generation
     }
 
+    fn subject_is_current_or_sibling(&self, subject_id: &str) -> bool {
+        if self.state.active_subject_id.as_deref() == Some(subject_id) {
+            return true;
+        }
+        self.state.is_waiting_for_download_stream
+            && self
+                .state
+                .selected_details
+                .as_ref()
+                .is_some_and(|d| d.sibling_ids().iter().any(|s| s == subject_id))
+    }
+
     fn details_context_is_current(&self, context: RequestContext, subject_id: &str) -> bool {
         context.generation == self.state.provider_generation
             && (context.provider == self.state.active_provider
@@ -318,6 +305,7 @@ impl App {
     }
 
     fn persist_config(&self) {
+        crate::player::clear_cached_player_executables();
         let active_mode = match self.state.mode() {
             crate::tui::state::AppMode::Tv => "tv",
             crate::tui::state::AppMode::Streaming => "streaming",
@@ -349,7 +337,31 @@ impl App {
             mpv_path: self.state.mpv_path.clone(),
             iina_path: self.state.iina_path.clone(),
         };
-        crate::tui::config::save(&config);
+        self.config_persist.schedule(move || {
+            crate::tui::config::save(&config);
+        });
+    }
+
+    fn persist_history(&self) {
+        let history = self.state.history.clone();
+        self.history_persist.schedule(move || {
+            history.save();
+        });
+    }
+
+    fn persist_favorites(&self) {
+        let favorites = self.state.favorites.clone();
+        self.favorites_persist.schedule(move || {
+            favorites.save();
+        });
+    }
+
+    pub(super) async fn flush_all_persists(&self) {
+        tokio::join!(
+            self.config_persist.flush(),
+            self.history_persist.flush(),
+            self.favorites_persist.flush(),
+        );
     }
 
     fn save_installed_addons(&self) {
@@ -361,68 +373,19 @@ impl App {
     }
 
     fn save_tv_playlists(&self) {
-        let Some(path) = crate::config::tv_path() else {
-            return;
-        };
-        let Ok(json) = serde_json::to_string_pretty(&self.state.tv_playlists) else {
-            return;
-        };
-        tokio::task::spawn_blocking(move || {
-            if let Some(app_dir) = path.parent()
-                && std::fs::create_dir_all(app_dir).is_err()
-            {
-                return;
-            }
-            if let Err(error) = crate::cache::atomic_write_file(&path, json.as_bytes()) {
-                log::warn!("failed to save tv playlists: {error}");
-            }
-        });
+        crate::config::save_tv_playlists(&self.state.tv_playlists);
     }
 
     fn load_tv_playlists_from_config(&mut self) {
-        self.state.tv_playlists.clear();
-        let Some(path) = crate::config::tv_path() else {
-            return;
-        };
-        if path.exists() {
-            match std::fs::read_to_string(&path) {
-                Ok(content) => match serde_json::from_str::<Vec<String>>(&content) {
-                    Ok(list) => {
-                        let mut seen = std::collections::HashSet::new();
-                        self.state.tv_playlists = list
-                            .into_iter()
-                            .map(|item| item.trim().to_string())
-                            .filter(|item| !item.is_empty() && seen.insert(item.clone()))
-                            .collect();
-                    }
-                    Err(e) => {
-                        let stamp = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        let corrupt_path = path.with_extension(format!("corrupt.{stamp}"));
-                        log::error!(
-                            "failed to parse tv playlists from {} ({e}), rotating to {}",
-                            crate::logging::sanitize_path(&path),
-                            crate::logging::sanitize_path(&corrupt_path)
-                        );
-                        let _ = std::fs::rename(&path, corrupt_path);
-                    }
-                },
-                Err(e) => {
-                    log::warn!(
-                        "failed to read tv playlists from {}: {e}",
-                        crate::logging::sanitize_path(&path)
-                    );
-                }
-            }
-        }
+        self.state.tv_playlists = crate::config::load_tv_playlists();
     }
 
-    fn reload_tv_playlists(&self) {
+    fn reload_tv_playlists(&mut self) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        self.state.tv_generation += 1;
+        let generation = self.state.tv_generation;
         let playlists = self.state.tv_playlists.clone();
         let sender = self.action_sender.clone();
         handle.spawn(async move {
@@ -450,8 +413,13 @@ impl App {
                     }
                 }
             }
+            const MAX_TOTAL_CHANNELS: usize = 100_000;
+            if all_channels.len() > MAX_TOTAL_CHANNELS {
+                log::warn!("tv playlists exceeded {MAX_TOTAL_CHANNELS} total channels; truncating");
+                all_channels.truncate(MAX_TOTAL_CHANNELS);
+            }
             sender
-                .send(Action::TvChannelsLoaded(all_channels, failed))
+                .send(Action::TvChannelsLoaded(all_channels, failed, generation))
                 .ok();
         });
     }
@@ -498,5 +466,30 @@ impl App {
                 self.action_sender.send(Action::AddonInputToggle(true)).ok();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PersistSlot;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn test_persist_slot_chains_and_flushes_in_order() {
+        let slot = PersistSlot::default();
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        for idx in 1..=3 {
+            let log_clone = Arc::clone(&log);
+            slot.schedule(move || {
+                if idx == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                log_clone.lock().unwrap().push(idx);
+            });
+        }
+
+        slot.flush().await;
+        assert_eq!(*log.lock().unwrap(), vec![1, 2, 3]);
     }
 }

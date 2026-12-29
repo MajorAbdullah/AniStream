@@ -177,10 +177,10 @@ pub struct DetailsScreenLayout {
     pub footer_area: Rect,
 }
 
-pub fn details_screen_layout(
+fn details_screen_layout_base(
     area: Rect,
     selected_details: Option<&MediaDetails>,
-) -> DetailsScreenLayout {
+) -> (DetailsLayoutTier, Rect, Rect, Rect, Rect) {
     let tier = DetailsLayoutTier::for_area(area);
     let header_height = tier.header_height(area, selected_details);
     let footer_height = tier.footer_height(area.width);
@@ -192,17 +192,24 @@ pub fn details_screen_layout(
         Constraint::Length(footer_height),
     ])
     .split(area);
+    (tier, chunks[0], chunks[1], chunks[2], chunks[3])
+}
 
-    let header_area = chunks[0];
+pub fn details_screen_layout(
+    area: Rect,
+    selected_details: Option<&MediaDetails>,
+) -> DetailsScreenLayout {
+    let (tier, header_area, workflow_area, bottom_area, footer_area) =
+        details_screen_layout_base(area, selected_details);
     let synopsis_area = compute_synopsis_area(header_area, tier, selected_details);
 
     DetailsScreenLayout {
         tier,
         header_area,
         synopsis_area,
-        workflow_area: chunks[1],
-        bottom_area: chunks[2],
-        footer_area: chunks[3],
+        workflow_area,
+        bottom_area,
+        footer_area,
     }
 }
 
@@ -329,120 +336,188 @@ fn compute_synopsis_area(
 
 pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     let modal_active = state.has_active_modal();
-    let layout = details_screen_layout(area, state.selected_details.as_ref());
-    let tier = layout.tier;
-    let header_area = layout.header_area;
-    let workflow_area = layout.workflow_area;
-    let bottom_area = layout.bottom_area;
-    let footer_area = layout.footer_area;
-    let details = match &state.selected_details {
-        Some(d) => d,
-        None => {
-            if let Some(err) = &state.details_error {
-                let box_width = area.width.saturating_sub(4).clamp(30, 60).min(area.width);
-                let box_height = area.height.saturating_sub(2).clamp(5, 7).min(area.height);
-                let x = area.x + (area.width.saturating_sub(box_width)) / 2;
-                let y = area.y + (area.height.saturating_sub(box_height)) / 2;
-                let error_area = Rect::new(x, y, box_width, box_height);
+    let (tier, header_area, workflow_area, bottom_area, footer_area) =
+        details_screen_layout_base(area, state.selected_details.as_ref());
+    if state.selected_details.is_none() {
+        draw_details_placeholder(frame, area, state, theme, modal_active);
+        return;
+    }
+    let (is_series, has_languages, title) =
+        draw_details_header(frame, header_area, tier, state, theme, modal_active);
+    draw_details_lower(
+        frame,
+        area,
+        workflow_area,
+        bottom_area,
+        state,
+        theme,
+        modal_active,
+        &title,
+        has_languages,
+        is_series,
+    );
 
-                let error_block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(crate::tui::overlay::border_type(state.basic_terminal))
-                    .border_style(if modal_active {
-                        theme.muted
-                    } else {
-                        theme.error
-                    })
-                    .title(Line::from(vec![Span::styled(
-                        " Error Loading Details ",
-                        if modal_active {
-                            theme.muted
-                        } else {
-                            theme.error.add_modifier(Modifier::BOLD)
-                        },
-                    )]));
-
-                let err_msg =
-                    crate::tui::text::truncate_width(err, (box_width.saturating_sub(4)) as usize);
-                let mut text = vec![
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        err_msg,
-                        if modal_active {
-                            theme.muted
-                        } else {
-                            theme.text
-                        },
-                    )),
-                    Line::from(""),
-                ];
-                let hint_spans = if modal_active {
-                    vec![
-                        Span::styled("[r] Retry", theme.muted),
-                        Span::raw("   "),
-                        Span::styled("[Esc] Back", theme.muted),
-                    ]
-                } else {
-                    let mut s = crate::tui::overlay::key_hint("r", "Retry", theme);
-                    s.push(Span::raw("   "));
-                    s.extend(crate::tui::overlay::key_hint("Esc", "Back", theme));
-                    s
-                };
-                text.push(Line::from(hint_spans));
-
-                let error_p = Paragraph::new(text)
-                    .block(error_block)
-                    .alignment(Alignment::Center);
-
-                frame.render_widget(error_p, error_area);
-                return;
-            }
-
-            let spinner = stream_loading_spinner(state.tick_count, state.basic_terminal);
-
-            let vertical_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Percentage(45),
-                    Constraint::Length(1),
-                    Constraint::Percentage(50),
-                ])
-                .split(area);
-
-            let loading_spans = if modal_active {
-                vec![Span::styled(
-                    if state.basic_terminal {
-                        format!("Loading details {spinner}")
-                    } else {
-                        format!("{spinner}   Loading details...")
-                    },
-                    theme.muted,
-                )]
-            } else if state.basic_terminal {
-                vec![Span::styled(
-                    format!("Loading details {spinner}"),
-                    theme.lavender,
-                )]
-            } else {
-                vec![
-                    Span::styled(
-                        format!("{spinner} "),
-                        theme.accent.add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                    Span::styled(
-                        "Loading details...",
-                        theme.subtext1.add_modifier(Modifier::BOLD),
-                    ),
-                ]
-            };
-            let loading_p = Paragraph::new(Line::from(loading_spans))
-                .alignment(ratatui::layout::Alignment::Center);
-            frame.render_widget(loading_p, vertical_chunks[1]);
-            return;
+    let (mut primary_footer, secondary_footer) =
+        details_footer(state, theme, area.width, modal_active);
+    let footer_p = if area.width >= DETAILS_FOOTER_SPLIT_THRESHOLD {
+        primary_footer.extend(secondary_footer);
+        Paragraph::new(Line::from(primary_footer))
+    } else {
+        if let Some(last) = primary_footer.last_mut() {
+            *last = Span::raw("");
         }
-    };
+        Paragraph::new(vec![
+            Line::from(primary_footer),
+            Line::from(secondary_footer),
+        ])
+    }
+    .alignment(Alignment::Center);
+    frame.render_widget(footer_p, footer_area);
 
+    if state.show_overview_modal {
+        crate::tui::overlay::overview_modal(
+            frame,
+            area,
+            &state.overview_modal_title,
+            &state.overview_modal_content,
+            state.overview_modal_scroll,
+            theme,
+            state.basic_terminal,
+        );
+    }
+}
+
+fn draw_details_placeholder(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    modal_active: bool,
+) {
+    if let Some(err) = &state.details_error {
+        let box_width = area.width.saturating_sub(4).clamp(30, 60).min(area.width);
+        let wrap_width = (box_width as usize).saturating_sub(6).max(16);
+        let wrapped_err = crate::tui::text::wrap_text(err, wrap_width);
+        let body_lines = wrapped_err.len().max(1) as u16;
+        let box_height = area
+            .height
+            .saturating_sub(2)
+            .clamp(5, body_lines.saturating_add(5))
+            .min(area.height);
+        let x = area.x + (area.width.saturating_sub(box_width)) / 2;
+        let y = area.y + (area.height.saturating_sub(box_height)) / 2;
+        let error_area = Rect::new(x, y, box_width, box_height);
+
+        let error_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(crate::tui::overlay::border_type(state.basic_terminal))
+            .border_style(if modal_active {
+                theme.muted
+            } else {
+                theme.error
+            })
+            .title(Line::from(vec![Span::styled(
+                format!(
+                    " {} ",
+                    crate::tui::text::truncate_width(
+                        "Error Loading Details",
+                        (box_width as usize).saturating_sub(4),
+                    )
+                ),
+                if modal_active {
+                    theme.muted
+                } else {
+                    theme.error.add_modifier(Modifier::BOLD)
+                },
+            )]));
+
+        let err_style = if modal_active {
+            theme.muted
+        } else {
+            theme.text
+        };
+        let mut text = Vec::new();
+        if box_height > 5 {
+            text.push(Line::from(""));
+        }
+        if wrapped_err.is_empty() {
+            text.push(Line::from(Span::styled(
+                crate::tui::text::truncate_width(err, wrap_width),
+                err_style,
+            )));
+        } else {
+            for line in wrapped_err {
+                text.push(Line::from(Span::styled(line, err_style)));
+            }
+        }
+        text.push(Line::from(""));
+        let hint_spans = if modal_active {
+            vec![
+                Span::styled("[r] Retry", theme.muted),
+                Span::raw("   "),
+                Span::styled("[Esc] Back", theme.muted),
+            ]
+        } else {
+            let mut s = crate::tui::overlay::key_hint("r", "Retry", theme);
+            s.push(Span::raw("   "));
+            s.extend(crate::tui::overlay::key_hint("Esc", "Back", theme));
+            s
+        };
+        text.push(Line::from(hint_spans));
+
+        let error_p = Paragraph::new(text)
+            .block(error_block)
+            .alignment(Alignment::Center);
+
+        frame.render_widget(error_p, error_area);
+        return;
+    }
+
+    let spinner = stream_loading_spinner(state.tick_count, state.basic_terminal);
+
+    let vertical_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(45),
+            Constraint::Length(1),
+            Constraint::Percentage(50),
+        ])
+        .split(area);
+
+    let (spin_style, text_style) = if modal_active {
+        (theme.muted, theme.muted)
+    } else {
+        (
+            theme.accent.add_modifier(Modifier::BOLD),
+            theme.subtext1.add_modifier(Modifier::BOLD),
+        )
+    };
+    let loading_spans = if state.basic_terminal {
+        vec![Span::styled(
+            format!("Loading details {spinner}"),
+            text_style,
+        )]
+    } else {
+        vec![
+            Span::styled(format!("{spinner} "), spin_style),
+            Span::raw(" "),
+            Span::styled("Loading details...", text_style),
+        ]
+    };
+    let loading_p =
+        Paragraph::new(Line::from(loading_spans)).alignment(ratatui::layout::Alignment::Center);
+    frame.render_widget(loading_p, vertical_chunks[1]);
+}
+
+fn draw_details_header(
+    frame: &mut Frame,
+    header_area: Rect,
+    tier: DetailsLayoutTier,
+    state: &mut AppState,
+    theme: &Theme,
+    modal_active: bool,
+) -> (bool, bool, String) {
+    let details = state.selected_details.as_ref().expect("checked above");
     let raw_title = if !details.title.trim().is_empty() {
         &details.title
     } else if let Some(res) = state.search_results.iter().find(|r| {
@@ -680,7 +755,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         if state.basic_terminal {
             badge_spans.push(Span::styled("IMDb ", b_rating_s));
         } else {
-            badge_spans.push(Span::styled("★ ", b_rating_s));
+            badge_spans.push(Span::styled(crate::tui::text::star(false), b_rating_s));
         }
         badge_spans.push(Span::styled(imdb_rating, b_rating_s));
     }
@@ -849,7 +924,8 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                 } else {
                     let truncated =
                         crate::tui::text::truncate_width(last, text_width.saturating_sub(hint_w));
-                    *last = format!("{truncated}{hint}");
+                    let base = truncated.trim_end_matches('.');
+                    *last = format!("{base}{hint}");
                 }
             }
         }
@@ -871,6 +947,23 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
 
     let meta_p = Paragraph::new(rendered_lines);
     frame.render_widget(meta_p, meta_area);
+    (is_series, has_languages, title.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_details_lower(
+    frame: &mut Frame,
+    area: Rect,
+    workflow_area: Rect,
+    bottom_area: Rect,
+    state: &mut AppState,
+    theme: &Theme,
+    modal_active: bool,
+    title: &str,
+    has_languages: bool,
+    is_series: bool,
+) {
+    let details = state.selected_details.as_ref().expect("checked above");
     let streams_count = state.selected_resources.len();
 
     render_workflow(
@@ -1075,139 +1168,172 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             );
         }
 
-        let episodes_focused =
-            !modal_active && state.details_pane == crate::tui::state::DetailsPane::Episodes;
-        let (eps_border, eps_title_style, _eps_highlight_style, _eps_highlight_symbol) =
-            pane_styles(episodes_focused, modal_active, state.basic_terminal, theme);
-        let selected_ep = state.episode_list_state.selected();
+        if let Some(area) = eps_area {
+            let episodes_focused =
+                !modal_active && state.details_pane == crate::tui::state::DetailsPane::Episodes;
+            let (eps_border, eps_title_style, _eps_highlight_style, _eps_highlight_symbol) =
+                pane_styles(episodes_focused, modal_active, state.basic_terminal, theme);
+            let selected_ep = state.episode_list_state.selected();
 
-        let ep_items: Vec<ListItem> = if let Some(ep_numbers) = state
-            .available_episode_numbers
-            .get(state.season_list_state.selected().unwrap_or(0))
-        {
             let season_idx = state.season_list_state.selected().unwrap_or(0);
-            let se_num = state
-                .available_seasons
-                .get(season_idx)
-                .map(|s| s.number)
-                .unwrap_or(1);
-            let subject_id = state.active_subject_id.as_deref().unwrap_or("");
-            let provider = state.provider_for_subject(subject_id).cache_key();
+            let ep_items: Vec<ListItem> = if let Some(ep_numbers) =
+                state.available_episode_numbers.get(season_idx)
+            {
+                let se_num = state
+                    .available_seasons
+                    .get(season_idx)
+                    .map(|s| s.number)
+                    .unwrap_or(1);
+                let subject_id = state.active_subject_id.as_deref().unwrap_or("");
+                let provider_kind = state.provider_for_subject(subject_id);
+                let provider = provider_kind.cache_key();
 
-            let check_sym = if state.basic_terminal { "[x] " } else { "✓ " };
-            let play_sym = if state.basic_terminal { "[>] " } else { "▶ " };
-            let unwatched_sym = if state.basic_terminal { "    " } else { "  " };
-            let ep_max_w = eps_area.map_or(40, |a| a.width.saturating_sub(6)) as usize;
-            ep_numbers
-                .iter()
-                .enumerate()
-                .map(|(i, &ep)| {
-                    let is_selected = Some(i) == selected_ep;
-                    let ep_title_opt = details
-                        .seasons
-                        .iter()
-                        .find(|s| s.number == se_num)
-                        .and_then(|s| s.episodes.iter().find(|e| e.number == ep))
-                        .and_then(|e| e.title.as_deref())
-                        .filter(|t| {
-                            let trim = t.trim();
-                            !trim.is_empty()
-                                && !trim.eq_ignore_ascii_case(&format!("Episode {ep}"))
-                                && !trim.eq_ignore_ascii_case(&format!("EP {ep}"))
-                        });
-                    let sym = if let Some(hist) =
-                        state
-                            .history
-                            .get_item(provider, subject_id, se_num, ep, Some(title))
-                    {
-                        if hist.completed {
-                            check_sym
-                        } else if hist.is_in_progress() {
-                            play_sym
-                        } else {
-                            unwatched_sym
+                let ep_titles: std::collections::HashMap<usize, &str> = details
+                    .seasons
+                    .iter()
+                    .find(|s| s.number == se_num)
+                    .map(|s| {
+                        s.episodes
+                            .iter()
+                            .filter_map(|e| {
+                                let t = e.title.as_deref()?.trim();
+                                if is_generic_episode_title(t, e.number) {
+                                    None
+                                } else {
+                                    Some((e.number, t))
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let clean_title = crate::providers::moviebox::clean_moviebox_title(title);
+                let mut movie_hist: Option<&crate::history::WatchHistoryItem> = None;
+                let mut ep_hist: std::collections::HashMap<
+                    usize,
+                    &crate::history::WatchHistoryItem,
+                > = std::collections::HashMap::new();
+                for item in &state.history.recent {
+                    let same_provider =
+                        crate::providers::models::ProviderKind::parse(&item.provider)
+                            .is_some_and(|p| p == provider_kind)
+                            || item.provider.trim().eq_ignore_ascii_case(provider);
+                    let id_match = same_provider && item.subject_id == subject_id;
+                    let title_match = if id_match {
+                        false
+                    } else {
+                        let clean_i = crate::providers::moviebox::clean_moviebox_title(&item.title);
+                        !clean_i.is_empty() && clean_i.eq_ignore_ascii_case(clean_title)
+                    };
+                    if !id_match && !title_match {
+                        continue;
+                    }
+                    if item.stype == 1 {
+                        if movie_hist.is_none() {
+                            movie_hist = Some(item);
                         }
-                    } else if state.history.is_watched(provider, subject_id, se_num, ep) {
-                        check_sym
-                    } else {
-                        unwatched_sym
-                    };
-                    let progress_info = state
-                        .history
-                        .get_item(provider, subject_id, se_num, ep, Some(title))
-                        .filter(|h| !h.completed && h.is_in_progress())
-                        .map(
-                            |h| match (h.progress_percentage(), h.formatted_remaining()) {
-                                (Some(p), Some(r)) => format!(" ({:.0}% · {r})", p),
-                                (Some(p), None) => format!(" ({:.0}%)", p),
-                                (None, Some(r)) => format!(" ({r})"),
-                                (None, None) => String::new(),
-                            },
-                        )
-                        .unwrap_or_default();
-                    let sym_w = crate::tui::text::width(sym);
-                    let prog_w = crate::tui::text::width(&progress_info);
-                    let title_budget = ep_max_w.saturating_sub(sym_w + prog_w).max(8);
-                    let ep_base = if let Some(t) = ep_title_opt {
-                        let candidate = format!("Episode {ep:02} · {t}");
-                        crate::tui::text::truncate_width(&candidate, title_budget).into_owned()
-                    } else {
-                        format!("Episode {ep:02}")
-                    };
-                    let item_style = if modal_active {
-                        theme.muted
-                    } else if is_selected && episodes_focused {
-                        crate::tui::overlay::selection_style(theme, state.basic_terminal)
-                    } else if is_selected {
-                        theme.subtext1.add_modifier(Modifier::BOLD)
-                    } else if let Some(hist) =
-                        state
-                            .history
-                            .get_item(provider, subject_id, se_num, ep, Some(title))
-                    {
-                        if hist.completed {
+                    } else if item.season == se_num {
+                        ep_hist.entry(item.episode).or_insert(item);
+                    }
+                }
+
+                let mut watched_key_buf = format!("{provider}::{subject_id}::{se_num}::");
+                let watched_prefix_len = watched_key_buf.len();
+
+                let check_sym = if state.basic_terminal { "[x] " } else { "✓ " };
+                let play_sym = if state.basic_terminal { "[>] " } else { "▶ " };
+                let unwatched_sym = if state.basic_terminal { "    " } else { "  " };
+                let ep_max_w = area.width.saturating_sub(6) as usize;
+                let sym_w_check = crate::tui::text::width(check_sym);
+                let sym_w_play = crate::tui::text::width(play_sym);
+                let sym_w_unwatched = crate::tui::text::width(unwatched_sym);
+
+                ep_numbers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ep)| {
+                        use std::fmt::Write as _;
+                        let is_selected = Some(i) == selected_ep;
+                        let ep_title_opt = ep_titles.get(&ep).copied();
+                        let hist_opt = ep_hist.get(&ep).copied().or(movie_hist);
+                        let is_watched = hist_opt.is_some_and(|h| h.completed) || {
+                            watched_key_buf.truncate(watched_prefix_len);
+                            let _ = write!(&mut watched_key_buf, "{ep}");
+                            state.history.contains_watched_key(&watched_key_buf)
+                        };
+                        let in_progress =
+                            !is_watched && hist_opt.is_some_and(|h| h.is_in_progress());
+
+                        let (sym, sym_w) = if is_watched {
+                            (check_sym, sym_w_check)
+                        } else if in_progress {
+                            (play_sym, sym_w_play)
+                        } else {
+                            (unwatched_sym, sym_w_unwatched)
+                        };
+
+                        let progress_info = if in_progress {
+                            hist_opt
+                                .map(
+                                    |h| match (h.progress_percentage(), h.formatted_remaining()) {
+                                        (Some(p), Some(r)) => format!(" ({:.0}% · {r})", p),
+                                        (Some(p), None) => format!(" ({:.0}%)", p),
+                                        (None, Some(r)) => format!(" ({r})"),
+                                        (None, None) => String::new(),
+                                    },
+                                )
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+
+                        let prog_w = crate::tui::text::width(&progress_info);
+                        let title_budget = ep_max_w.saturating_sub(sym_w + prog_w).max(8);
+                        let ep_base = if let Some(t) = ep_title_opt {
+                            let candidate = format!("Episode {ep:02} · {t}");
+                            crate::tui::text::truncate_width(&candidate, title_budget).into_owned()
+                        } else {
+                            format!("Episode {ep:02}")
+                        };
+                        let item_style = if modal_active {
+                            theme.muted
+                        } else if is_selected && episodes_focused {
+                            crate::tui::overlay::selection_style(theme, state.basic_terminal)
+                        } else if is_selected {
+                            theme.subtext1.add_modifier(Modifier::BOLD)
+                        } else if is_watched {
                             theme.text_dim
-                        } else if hist.is_in_progress() {
+                        } else if in_progress {
                             theme.accent
                         } else {
                             theme.text
-                        }
-                    } else if state.history.is_watched(provider, subject_id, se_num, ep) {
-                        theme.text_dim
-                    } else {
-                        theme.text
-                    };
-                    ListItem::new(format!("{sym}{ep_base}{progress_info}")).style(item_style)
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-        let episode_count = ep_items.len();
+                        };
+                        ListItem::new(format!("{sym}{ep_base}{progress_info}")).style(item_style)
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            let episode_count = ep_items.len();
 
-        let eps_list = List::new(ep_items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(crate::tui::overlay::border_type(state.basic_terminal))
-                .title(pane_title(
-                    "Episodes",
-                    episode_count,
-                    crate::tui::state::DetailsPane::Episodes,
-                    episodes_focused,
-                    state,
-                    eps_area.map_or(0, |a| a.width),
-                    modal_active,
-                ))
-                .title_style(eps_title_style)
-                .border_style(eps_border)
-                .padding(ratatui::widgets::Padding::horizontal(1)),
-        );
-        if let Some(area) = eps_area {
+            let eps_list = List::new(ep_items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(crate::tui::overlay::border_type(state.basic_terminal))
+                    .title(pane_title(
+                        "Episodes",
+                        episode_count,
+                        crate::tui::state::DetailsPane::Episodes,
+                        episodes_focused,
+                        state,
+                        area.width,
+                        modal_active,
+                    ))
+                    .title_style(eps_title_style)
+                    .border_style(eps_border)
+                    .padding(ratatui::widgets::Padding::horizontal(1)),
+            );
             frame.render_stateful_widget(eps_list, area, &mut state.episode_list_state);
-            let episode_count = state
-                .available_episode_numbers
-                .get(state.season_list_state.selected().unwrap_or(0))
-                .map_or(0, Vec::len);
             render_scroll_indicator(
                 frame,
                 area,
@@ -1235,7 +1361,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             .unwrap_or(0)
             .min(visible_count.saturating_sub(1));
         let marker = if streams_focused && !modal_active {
-            focus_title_marker(state.basic_terminal)
+            crate::tui::text::selection_marker(state.basic_terminal)
         } else {
             ""
         };
@@ -1260,7 +1386,10 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             title_full
         }
     } else if streams_focused && !modal_active {
-        format!(" {}Streams ", focus_title_marker(state.basic_terminal))
+        format!(
+            " {}Streams ",
+            crate::tui::text::selection_marker(state.basic_terminal)
+        )
     } else {
         " Streams ".to_string()
     };
@@ -1387,28 +1516,33 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                 let clean_source = crate::tui::text::clean_stream_text(file.source_label());
                 let is_redundant_source = {
                     let l = clean_source.to_ascii_lowercase();
-                    let parts: Vec<&str> = l
+                    let mut has_parts = false;
+                    let mut all_redundant = true;
+                    for p in l
                         .split(|c: char| c == '-' || c.is_whitespace())
                         .filter(|p| !p.is_empty())
-                        .collect();
-                    !parts.is_empty()
-                        && parts.iter().all(|p| {
-                            matches!(
-                                *p,
-                                "multi"
-                                    | "res"
-                                    | "hevc"
-                                    | "h264"
-                                    | "x265"
-                                    | "x264"
-                                    | "1080p"
-                                    | "720p"
-                                    | "480p"
-                                    | "360p"
-                                    | "4k"
-                                    | "direct"
-                            )
-                        })
+                    {
+                        has_parts = true;
+                        if !matches!(
+                            p,
+                            "multi"
+                                | "res"
+                                | "hevc"
+                                | "h264"
+                                | "x265"
+                                | "x264"
+                                | "1080p"
+                                | "720p"
+                                | "480p"
+                                | "360p"
+                                | "4k"
+                                | "direct"
+                        ) {
+                            all_redundant = false;
+                            break;
+                        }
+                    }
+                    has_parts && all_redundant
                 };
                 let upload_by = if !clean_source.is_empty() && !is_redundant_source {
                     clean_source
@@ -1477,28 +1611,28 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                 let cells: Vec<Cell> = if is_ultra_compact {
                     vec![
                         Cell::from(ratatui::text::Line::from(res_badge)),
-                        Cell::from(Span::styled(size_formatted.clone(), primary_style)),
+                        Cell::from(Span::styled(size_formatted, primary_style)),
                         Cell::from(Span::styled(release_title, primary_style)),
                     ]
                 } else if is_compact {
                     vec![
                         Cell::from(ratatui::text::Line::from(res_badge)),
-                        Cell::from(Span::styled(size_formatted.clone(), primary_style)),
+                        Cell::from(Span::styled(size_formatted, primary_style)),
                         Cell::from(Span::styled(format!("{codec:<6}"), secondary_style)),
                         Cell::from(Span::styled(release_title, primary_style)),
                     ]
                 } else if is_wide {
                     vec![
                         Cell::from(ratatui::text::Line::from(res_badge)),
-                        Cell::from(Span::styled(size_formatted.clone(), primary_style)),
-                        tags_cell.clone(),
+                        Cell::from(Span::styled(size_formatted, primary_style)),
+                        tags_cell,
                         Cell::from(Span::styled(upload_by, secondary_style)),
                         Cell::from(Span::styled(release_title, primary_style)),
                     ]
                 } else {
                     vec![
                         Cell::from(ratatui::text::Line::from(res_badge)),
-                        Cell::from(Span::styled(size_formatted.clone(), primary_style)),
+                        Cell::from(Span::styled(size_formatted, primary_style)),
                         tags_cell,
                         Cell::from(Span::styled(release_title, primary_style)),
                     ]
@@ -1537,11 +1671,20 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             || state.pending_episode_fetch.is_some()
             || !state.has_streams_settled;
 
+        let loading_streams_text = {
+            let spinner = stream_loading_spinner(state.tick_count, state.basic_terminal);
+            if state.basic_terminal {
+                format!("Loading streams {spinner}")
+            } else {
+                format!("{spinner}  Loading streams...")
+            }
+        };
+
         let msg = if waiting_for_language {
             "Choose an audio track to load streams.".to_string()
         } else if let Some(error) = &state.stream_error {
             if error.contains("No stream sources") || error.contains("No streams available") {
-                format!("No streams available on {provider_label}.")
+                format!("No streams available on {provider_label}.  [Tab] Change audio/season")
             } else if let Some(stripped) =
                 error.strip_prefix("Provider is temporarily unavailable: ")
             {
@@ -1550,21 +1693,11 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                 error.trim_end_matches('.').to_string()
             }
         } else if is_loading_streams {
-            let spinner = stream_loading_spinner(state.tick_count, state.basic_terminal);
-            if state.basic_terminal {
-                format!("Loading streams {spinner}")
-            } else {
-                format!("{spinner}  Loading streams...")
-            }
+            loading_streams_text.clone()
         } else if state.has_streams_settled && state.selected_resources.is_empty() {
-            format!("No stream sources found on {provider_label}.")
+            format!("No stream sources found on {provider_label}.  [Tab] Change audio/season")
         } else {
-            let spinner = stream_loading_spinner(state.tick_count, state.basic_terminal);
-            if state.basic_terminal {
-                format!("Loading streams {spinner}")
-            } else {
-                format!("{spinner}  Loading streams...")
-            }
+            loading_streams_text.clone()
         };
 
         let style = if modal_active {
@@ -1587,35 +1720,6 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
             .block(streams_block.clone());
         frame.render_widget(p, streams_area);
     }
-
-    let (mut primary_footer, secondary_footer) =
-        details_footer(state, theme, area.width, modal_active);
-    let footer_p = if area.width >= DETAILS_FOOTER_SPLIT_THRESHOLD {
-        primary_footer.extend(secondary_footer);
-        Paragraph::new(Line::from(primary_footer))
-    } else {
-        if let Some(last) = primary_footer.last_mut() {
-            *last = Span::raw("");
-        }
-        Paragraph::new(vec![
-            Line::from(primary_footer),
-            Line::from(secondary_footer),
-        ])
-    }
-    .alignment(Alignment::Center);
-    frame.render_widget(footer_p, footer_area);
-
-    if state.show_overview_modal {
-        crate::tui::overlay::overview_modal(
-            frame,
-            area,
-            &state.overview_modal_title,
-            &state.overview_modal_content,
-            state.overview_modal_scroll,
-            theme,
-            state.basic_terminal,
-        );
-    }
 }
 
 fn clean_language_name(value: &str) -> String {
@@ -1636,6 +1740,20 @@ fn clean_language_name(value: &str) -> String {
         name = "Spanish (LA)".to_string();
     }
     name
+}
+
+fn is_generic_episode_title(trim: &str, ep: usize) -> bool {
+    if trim.is_empty() {
+        return true;
+    }
+    let rest = if trim.len() >= 8 && trim[..8].eq_ignore_ascii_case("episode ") {
+        Some(trim[8..].trim())
+    } else if trim.len() >= 3 && trim[..3].eq_ignore_ascii_case("ep ") {
+        Some(trim[3..].trim())
+    } else {
+        None
+    };
+    rest.and_then(|s| s.parse::<usize>().ok()) == Some(ep)
 }
 
 pub fn clean_stream_release_title(filename: &str) -> String {
@@ -1690,7 +1808,7 @@ fn pane_title(
     modal_active: bool,
 ) -> Line<'static> {
     let marker = if focused && !modal_active {
-        focus_title_marker(state.basic_terminal)
+        crate::tui::text::selection_marker(state.basic_terminal)
     } else {
         ""
     };
@@ -1773,10 +1891,6 @@ fn selection_style(focused: bool, basic_terminal: bool, theme: &Theme) -> Style 
     }
 }
 
-fn focus_title_marker(basic_terminal: bool) -> &'static str {
-    if basic_terminal { "> " } else { "› " }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_workflow(
     frame: &mut Frame,
@@ -1846,7 +1960,7 @@ fn render_workflow(
         }
         if *pane == state.details_pane && !modal_active {
             spans.push(Span::styled(
-                focus_title_marker(state.basic_terminal),
+                crate::tui::text::selection_marker(state.basic_terminal),
                 theme.lavender.add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(label.clone(), focused_title_style(theme)));
@@ -2010,10 +2124,20 @@ fn details_footer(
         "Favorite"
     };
 
-    let (enter_label, d_label) = if is_streams {
-        ("Play", Some(if compact { "Save" } else { "Download" }))
+    let streams_empty = is_streams
+        && state.selected_resources.is_empty()
+        && (state.has_streams_settled || state.stream_error.is_some());
+    let (enter_key, enter_label, d_label) = if streams_empty {
+        ("r", "Retry", None)
+    } else if is_streams {
+        (
+            "Enter",
+            "Play",
+            Some(if compact { "Save" } else { "Download" }),
+        )
     } else if is_seasons {
         (
+            "Enter",
             "Select",
             Some(if compact {
                 "Download"
@@ -2023,6 +2147,7 @@ fn details_footer(
         )
     } else if is_episodes {
         (
+            "Enter",
             "Select",
             Some(if compact {
                 "Download"
@@ -2031,10 +2156,10 @@ fn details_footer(
             }),
         )
     } else {
-        ("Select", None)
+        ("Enter", "Select", None)
     };
 
-    let mut primary = footer_group("Enter", enter_label, true, theme, modal_active);
+    let mut primary = footer_group(enter_key, enter_label, true, theme, modal_active);
     if let Some(d) = d_label {
         primary.extend(footer_group("d", d, false, theme, modal_active));
     }
@@ -2042,6 +2167,14 @@ fn details_footer(
     let mut secondary = Vec::new();
     if !is_streams {
         secondary.extend(footer_group("Tab", "Streams", false, theme, modal_active));
+    } else if streams_empty {
+        secondary.extend(footer_group(
+            "Tab",
+            "Switch Pane",
+            false,
+            theme,
+            modal_active,
+        ));
     }
     secondary.extend(footer_group("f", fav_label, false, theme, modal_active));
     secondary.extend(footer_group("i", "Info", false, theme, modal_active));

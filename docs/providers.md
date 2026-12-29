@@ -15,9 +15,9 @@ MovieBox-TUI searches and streams media across multiple independent providers.
 
 ## Switching Providers
 
-- **Cycle Provider**: Press **`Ctrl+P`** on the home screen to switch to the next provider.
-- **Provider Menu**: Click the provider badge in the search bar (or press `Enter` on it) to open the provider selection menu.
-- **Enable / Disable Providers**: Open `/settings` → **Content Modes** → **Streaming Sources** to toggle providers on or off.
+- Press `Ctrl+P` on the home screen to switch to the next provider.
+- Click the provider badge in the search bar (or press `Enter` on it) to open the provider selection menu.
+- Open `/settings` -> Content Modes -> Streaming Sources to toggle providers on or off.
 
 ## BDIX Network Detection
 
@@ -38,10 +38,16 @@ pub trait Provider: Send + Sync {
 }
 ```
 
-New providers implement `Provider` (and optionally `ReleaseProvider` for multi-mirror streams), then register in `src/service.rs`. Responses are automatically cached as MessagePack envelopes.
+New providers implement `Provider` (including `episode_streams` for multi-mirror releases), then register in `src/service.rs`. Responses are cached as MessagePack envelopes.
 
 ### MovieBox CDN Manifest & Failover Resolution
 
 MovieBox CDN stream entries parse signed `CloudFront-Policy` and `Edge-Cache-Cookie` tokens to find stream roots. The manifest resolver accepts only `/dash/` resources. Unhosted legacy `/hls/` cookie targets are dropped to prevent 404 failures during playback or downloads.
 
 When upstream APIs return placeholder deprecation notices, MovieBox-TUI automatically queries the `/resource-position/v2` failover endpoint with scoped episode resolution to recover genuine signed MP4 streams, omitting the DASH Referer to prevent CDN HTTP 429 throttling.
+
+For geo-blocked regions, MovieBox requests try standard headers first so unblocked regions receive full-resolution streams, then fall back to `cloudfront-viewer-address: 0.0.0.0:443` on HTTP `403` and remember the fallback per client.
+
+### 4KHDHub Domain Failover & Preflight
+
+4KHDHub automatically fails over across known mirror domains (`4khdhub.lol`, `4khdhub.fans`, `4khdhub.dad`, `4khdhub.one`) and tracks canonical redirects. HubCloud extraction forwards `Referer` headers, unwraps `play4u` links, filters out archives and UI noise links, and runs magic-byte preflight sniffing with readable upstream error reporting.

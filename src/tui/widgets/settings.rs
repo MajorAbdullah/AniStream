@@ -85,12 +85,8 @@ pub fn settings_row_rects(popup_area: Rect, category: SettingsCategory) -> Vec<R
         height: popup_area.height.saturating_sub(2),
     };
     let rows_height = category.row_count() as u16;
-    let sections = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Length(rows_height),
-        Constraint::Min(0),
-    ])
-    .split(inner);
+    let sections =
+        Layout::vertical([Constraint::Length(2), Constraint::Length(rows_height)]).split(inner);
     let rows_area = sections[1];
     let card_x = popup_area.x + 2;
     let card_width = popup_area.width.saturating_sub(4);
@@ -140,13 +136,17 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         return;
     }
 
+    let child_picker_open = state.show_theme_popup
+        || state.show_sources_popup
+        || state.player_picker_popup
+        || state.show_browse_popup;
+    if child_picker_open {
+        return;
+    }
+
     let rows_height = state.settings_category.row_count() as u16;
-    let sections = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Length(rows_height),
-        Constraint::Min(0),
-    ])
-    .split(inner);
+    let sections =
+        Layout::vertical([Constraint::Length(2), Constraint::Length(rows_height)]).split(inner);
 
     render_tabs(frame, sections[0], popup_area, state, theme);
     render_category_rows(frame, sections[1], popup_area, state, theme);
@@ -370,11 +370,11 @@ fn render_general_settings(frame: &mut Frame, area: Rect, state: &AppState, them
             .as_deref()
             .filter(|k| !k.is_empty() && *k != "auto")
         {
-            settings_player_label(Some(key))
+            settings_player_label(Some(key)).to_string()
         } else if let Some(first) = state.available_players.first() {
-            settings_player_label(Some(first.config_key()))
+            format!("Auto ({})", settings_player_label(Some(first.config_key())))
         } else {
-            settings_player_label(None)
+            settings_player_label(None).to_string()
         };
         let value_spans = vec![Span::styled(
             player_name,

@@ -5,6 +5,9 @@ use std::{path::Path, process::Command};
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const ENV_MOVIEBOX_PLAYER: &str = "MOVIEBOX_PLAYER";
 
+#[cfg(test)]
+pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(not(target_os = "windows"))]
 pub const STANDARD_UNIX_BIN_DIRS: &[&str] = &[
     "/opt/homebrew/bin",
@@ -63,7 +66,7 @@ pub fn detect() -> Vec<PlayerKind> {
 
     let is_termux = crate::config::is_termux_environment();
     let has_gui = has_graphical_display();
-    if is_termux && !has_gui && !android_openers().is_empty() {
+    if (cfg!(target_os = "android") || is_termux) && !has_gui && !android_openers().is_empty() {
         players.push(PlayerKind::AndroidIntent);
     }
 
@@ -103,24 +106,15 @@ pub fn supports_headers(kind: PlayerKind, headers: &[(String, String)]) -> bool 
     }
 }
 
-pub fn header_capable_players() -> &'static [PlayerKind] {
-    #[cfg(target_os = "macos")]
-    {
-        &[
-            PlayerKind::Mpv,
-            PlayerKind::Iina,
-            PlayerKind::Vlc,
-            PlayerKind::AndroidIntent,
-        ]
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        &[PlayerKind::Mpv, PlayerKind::Vlc, PlayerKind::AndroidIntent]
-    }
-}
-
 pub fn is_dash_url(url: &str) -> bool {
-    let clean = url.split('?').next().unwrap_or(url);
+    let clean = url
+        .split('#')
+        .next()
+        .unwrap_or(url)
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
     clean.ends_with(".mpd") || clean.contains("/dash/")
 }
 
@@ -241,7 +235,31 @@ pub enum AndroidOpener {
     SystemAm(String),
 }
 
+static ANDROID_OPENERS_CACHE: std::sync::RwLock<Option<(String, String, Vec<AndroidOpener>)>> =
+    std::sync::RwLock::new(None);
+static FLATPAK_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> =
+    std::sync::Mutex::new(None);
+
 pub fn probe_android_openers() -> Vec<AndroidOpener> {
+    let key = (
+        std::env::var("PREFIX").unwrap_or_default(),
+        std::env::var("MOVIEBOX_ANDROID_PLAYER_PATH").unwrap_or_default(),
+    );
+    if let Ok(guard) = ANDROID_OPENERS_CACHE.read()
+        && let Some((prefix, custom, cached)) = &*guard
+        && *prefix == key.0
+        && *custom == key.1
+    {
+        return cached.clone();
+    }
+    let probed = probe_android_openers_uncached();
+    if let Ok(mut guard) = ANDROID_OPENERS_CACHE.write() {
+        *guard = Some((key.0, key.1, probed.clone()));
+    }
+    probed
+}
+
+fn probe_android_openers_uncached() -> Vec<AndroidOpener> {
     let mut openers = Vec::new();
 
     if let Some(custom) = configured_executable("MOVIEBOX_ANDROID_PLAYER_PATH") {
@@ -336,22 +354,24 @@ fn append_android_intent_extras(
     headers: &[(String, String)],
 ) {
     if let Some(sub) = subtitle {
-        cmd.arg("-e").arg("subtitles_location").arg(sub);
         cmd.arg("--eu").arg("subtitles_location").arg(sub);
-        cmd.arg("-e").arg("subs").arg(sub);
         cmd.arg("--esal").arg("subs").arg(sub);
-        cmd.arg("-e").arg("subs.enable").arg(sub);
         cmd.arg("--esal").arg("subs.enable").arg(sub);
-        cmd.arg("-e").arg("sub").arg(sub);
         cmd.arg("--eu").arg("sub").arg(sub);
         cmd.arg("-e").arg("title_subtitle").arg(sub);
     }
+    let mut header_pairs = Vec::new();
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("user-agent") {
-            cmd.arg("-e").arg("User-Agent").arg(value);
+            header_pairs.push("User-Agent".to_string());
+            header_pairs.push(value.replace(',', ""));
         } else if name.eq_ignore_ascii_case("referer") {
-            cmd.arg("-e").arg("Referer").arg(value);
+            header_pairs.push("Referer".to_string());
+            header_pairs.push(value.replace(',', ""));
         }
+    }
+    if !header_pairs.is_empty() {
+        cmd.arg("--esa").arg("headers").arg(header_pairs.join(","));
     }
 }
 
@@ -480,6 +500,7 @@ pub fn mpv_stream_options(
         ("stream-buffer-size", "4M".into()),
     ];
     if is_dash_url(url) {
+        options.push(("ytdl", "yes".into()));
         options.push(("force-seekable", "yes".into()));
     } else if crate::providers::youtube::is_youtube_url(url) {
         options.push(("ytdl", "yes".into()));
@@ -497,19 +518,32 @@ pub fn mpv_stream_options(
     if let Some(start) = resume_seconds.filter(|&s| s > 0) {
         options.push(("start", start.to_string()));
     }
-    for (name, value) in headers {
+    // Playlists and providers supply these, so strip anything that could
+    // smuggle in a second header or option.
+    let clean = |strip_commas| {
+        headers
+            .iter()
+            .filter_map(move |(name, value)| sanitize_header_pair(name, value, strip_commas))
+    };
+    for (name, value) in clean(false) {
         if name.eq_ignore_ascii_case("user-agent") {
-            options.push(("user-agent", value.clone()));
+            options.push(("user-agent", value));
         } else if name.eq_ignore_ascii_case("referer") {
-            options.push(("referrer", value.clone()));
+            options.push(("referrer", value));
         }
     }
     for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("user-agent") && !name.eq_ignore_ascii_case("referer") {
-            options.push(("http-header-fields", format!("{name}: {value}")));
+        if name.eq_ignore_ascii_case("user-agent") || name.eq_ignore_ascii_case("referer") {
+            continue;
+        }
+        let Some((clean_name, clean_value)) = sanitize_header_pair(name, value, false) else {
+            continue;
+        };
+        options.push(("http-header-fields", format!("{clean_name}: {clean_value}")));
+        if let Some((_, ytdl_value)) = sanitize_header_pair(name, value, true) {
             options.push((
                 "ytdl-raw-options-append",
-                format!("add-header={name}:{value}"),
+                format!("add-header={clean_name}:{ytdl_value}"),
             ));
         }
     }
@@ -543,7 +577,13 @@ fn mpv_command(
         command.arg("--idle=no").arg("--keep-open=no");
     }
     for (name, value) in mpv_stream_options(url, headers, resume_seconds, max_height) {
-        command.arg(format!("{prefix}{name}={value}"));
+        match name {
+            // Setting the list again would drop the earlier header.
+            "http-header-fields" => command.arg(format!("{prefix}{name}-append={value}")),
+            // IINA does not pass this on to its own yt-dlp.
+            "ytdl-raw-options-append" if iina => &mut command,
+            _ => command.arg(format!("{prefix}{name}={value}")),
+        };
     }
     if let Some((provider, subject_id, season, episode)) = tracker {
         if let Some(script_path) = tracker::ensure_tracker_script() {
@@ -572,9 +612,28 @@ fn mpv_command(
     if is_flatpak_executable(&executable) && (url.starts_with('/') || url.starts_with("file://")) {
         command.arg("@@").arg(url).arg("@@");
     } else {
-        command.arg(url);
+        command.arg("--").arg(url);
     }
     command
+}
+
+pub(crate) fn sanitize_header_pair(
+    name: &str,
+    value: &str,
+    strip_commas: bool,
+) -> Option<(String, String)> {
+    let clean_name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let clean_value: String = value
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\r' && *c != '\n' && (!strip_commas || *c != ','))
+        .collect();
+    if clean_name.is_empty() || clean_value.is_empty() {
+        return None;
+    }
+    Some((clean_name, clean_value))
 }
 
 #[cfg(target_os = "macos")]
@@ -661,7 +720,7 @@ fn iina_command(
     let mut command = match iina_resolution() {
         Some(IinaResolution::Cli(executable)) => {
             let mut c = Command::new(executable);
-            c.arg("--keep-running").arg("--no-stdin");
+            c.arg("--no-stdin");
             c
         }
         Some(IinaResolution::AppFallback) => {
@@ -739,10 +798,13 @@ fn vlc_command(
     }
 
     for (name, value) in headers {
-        if name.eq_ignore_ascii_case("referer") {
-            command.arg(format!("--http-referrer={value}"));
-        } else if name.eq_ignore_ascii_case("user-agent") {
-            command.arg(format!("--http-user-agent={value}"));
+        let Some((clean_name, clean_value)) = sanitize_header_pair(name, value, false) else {
+            continue;
+        };
+        if clean_name.eq_ignore_ascii_case("referer") {
+            command.arg(format!("--http-referrer={clean_value}"));
+        } else if clean_name.eq_ignore_ascii_case("user-agent") {
+            command.arg(format!("--http-user-agent={clean_value}"));
         }
     }
     if let Some(subtitle) = subtitle {
@@ -753,7 +815,7 @@ fn vlc_command(
     if is_flatpak_executable(&executable) && (url.starts_with('/') || url.starts_with("file://")) {
         command.arg("@@").arg(url).arg("@@");
     } else {
-        command.arg(url);
+        command.arg("--").arg(url);
     }
     command
 }
@@ -892,20 +954,6 @@ pub fn windows_mpv_candidate_paths(
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for name in &[
-            "mpv.exe",
-            "mpv.com",
-            "mpvnet.exe",
-            "mpvnet.com",
-            r"mpv\mpv.exe",
-            r"mpv\mpv.com",
-            r"mpv.net\mpvnet.exe",
-            r"mpv.net\mpv.exe",
-        ] {
-            candidates.push(cwd.join(name).to_string_lossy().into_owned());
-        }
-    }
 
     if let Some(local) = localappdata {
         candidates.push(format!(r"{local}\Microsoft\WinGet\Links\mpv.exe"));
@@ -942,31 +990,6 @@ pub fn windows_mpv_candidate_paths(
     }
 
     if let Some(home) = userprofile {
-        for sub in &["Downloads", "Desktop"] {
-            let folder = home.join(sub);
-            candidates.push(folder.join("mpv.exe").to_string_lossy().into_owned());
-            candidates.push(folder.join("mpv.com").to_string_lossy().into_owned());
-            candidates.push(folder.join("mpvnet.exe").to_string_lossy().into_owned());
-
-            if folder.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&folder) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        let folder_name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        if folder_name.contains("mpv") && path.is_dir() {
-                            candidates.push(path.join("mpv.exe").to_string_lossy().into_owned());
-                            candidates.push(path.join("mpv.com").to_string_lossy().into_owned());
-                            candidates.push(path.join("mpvnet.exe").to_string_lossy().into_owned());
-                        }
-                    }
-                }
-            }
-        }
-
         candidates.push(
             home.join(r"scoop\shims\mpv.exe")
                 .to_string_lossy()
@@ -1059,11 +1082,6 @@ pub fn windows_vlc_candidate_paths(
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for name in &["vlc.exe", r"vlc\vlc.exe", r"VideoLAN\VLC\vlc.exe"] {
-            candidates.push(cwd.join(name).to_string_lossy().into_owned());
-        }
-    }
 
     if let Some(local) = localappdata {
         candidates.push(format!(r"{local}\Microsoft\WinGet\Links\vlc.exe"));
@@ -1095,28 +1113,6 @@ pub fn windows_vlc_candidate_paths(
     }
 
     if let Some(home) = userprofile {
-        for sub in &["Downloads", "Desktop"] {
-            let folder = home.join(sub);
-            candidates.push(folder.join("vlc.exe").to_string_lossy().into_owned());
-            if folder.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&folder) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        let folder_name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        if (folder_name.contains("vlc") || folder_name.contains("videolan"))
-                            && path.is_dir()
-                        {
-                            candidates.push(path.join("vlc.exe").to_string_lossy().into_owned());
-                        }
-                    }
-                }
-            }
-        }
-
         candidates.push(
             home.join(r"scoop\shims\vlc.exe")
                 .to_string_lossy()
@@ -1387,9 +1383,32 @@ pub fn clear_cached_player_executables() {
     if let Ok(mut guard) = IINA_CACHED.write() {
         *guard = None;
     }
+    if let Ok(mut guard) = ANDROID_OPENERS_CACHE.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = FLATPAK_CACHE.lock() {
+        *guard = None;
+    }
 }
 
 fn flatpak_executable(app_id: &str) -> Option<String> {
+    let key = format!("{app_id}|{}", std::env::var("PATH").unwrap_or_default());
+    if let Ok(guard) = FLATPAK_CACHE.lock()
+        && let Some(map) = &*guard
+        && let Some(&found) = map.get(&key)
+    {
+        return found.then(|| format!("flatpak run {app_id}"));
+    }
+    let found = flatpak_executable_probe(app_id).is_some();
+    if let Ok(mut guard) = FLATPAK_CACHE.lock() {
+        guard
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(key, found);
+    }
+    found.then(|| format!("flatpak run {app_id}"))
+}
+
+fn flatpak_executable_probe(app_id: &str) -> Option<String> {
     if !cfg!(target_os = "linux") {
         return None;
     }
@@ -1422,21 +1441,33 @@ fn flatpak_executable(app_id: &str) -> Option<String> {
 }
 
 fn configured_executable(variable: &str) -> Option<String> {
-    let raw = std::env::var(variable).ok().or_else(|| {
-        let cfg = crate::config::load();
-        match variable {
-            "MOVIEBOX_VLC_PATH" => cfg.vlc_path,
-            "MOVIEBOX_MPV_PATH" => cfg.mpv_path,
-            "MOVIEBOX_IINA_PATH" => cfg.iina_path,
-            _ => None,
-        }
-    })?;
+    if let Ok(raw) = std::env::var(variable) {
+        return validate_executable_candidate(&raw);
+    }
+    let cfg = crate::config::load();
+    configured_executable_with_config(variable, &cfg)
+}
+
+pub(crate) fn configured_executable_with_config(
+    variable: &str,
+    cfg: &crate::config::Config,
+) -> Option<String> {
+    let raw = match variable {
+        "MOVIEBOX_VLC_PATH" => cfg.vlc_path.as_deref(),
+        "MOVIEBOX_MPV_PATH" => cfg.mpv_path.as_deref(),
+        "MOVIEBOX_IINA_PATH" => cfg.iina_path.as_deref(),
+        _ => None,
+    }?;
+    validate_executable_candidate(raw)
+}
+
+fn validate_executable_candidate(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if trimmed.starts_with("flatpak run ")
-        || Path::new(trimmed).exists()
+        || Path::new(trimmed).is_file()
         || find_in_path(trimmed).is_some()
     {
         Some(trimmed.to_string())
@@ -1446,15 +1477,16 @@ fn configured_executable(variable: &str) -> Option<String> {
 }
 
 pub(crate) fn find_in_path(name: &str) -> Option<String> {
-    if std::path::Path::new(name).is_file() {
+    let explicit_path = name.contains('/') || name.contains('\\');
+    if explicit_path && std::path::Path::new(name).is_file() {
         return Some(name.to_string());
     }
     #[cfg(target_os = "windows")]
     {
-        if std::path::Path::new(&format!("{name}.exe")).is_file() {
+        if explicit_path && std::path::Path::new(&format!("{name}.exe")).is_file() {
             return Some(format!("{name}.exe"));
         }
-        if std::path::Path::new(&format!("{name}.com")).is_file() {
+        if explicit_path && std::path::Path::new(&format!("{name}.com")).is_file() {
             return Some(format!("{name}.com"));
         }
     }
@@ -1704,17 +1736,50 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(args.contains(&"--user-agent=CustomUA".to_string()));
         assert!(args.contains(&"--referrer=https://example.com/".to_string()));
-        assert!(args.contains(&"--http-header-fields=Cookie: session=abc, token=123".to_string()));
-        assert!(args.contains(&"--http-header-fields=Accept: text/html, */*".to_string()));
+        assert!(
+            args.contains(
+                &"--http-header-fields-append=Cookie: session=abc, token=123".to_string()
+            )
+        );
+        assert!(args.contains(&"--http-header-fields-append=Accept: text/html, */*".to_string()));
     }
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn test_android_intent_commands_fallback_order() {
-        let _lock = ENV_MUTEX.lock().unwrap();
-        let temp_dir =
-            std::env::temp_dir().join(format!("termux_fallback_test_{}", std::process::id()));
-        let bin_dir = temp_dir.join("bin");
+    fn dash_url_explicitly_enables_ytdl_for_mpv_and_iina() {
+        let dash_url = "http://127.0.0.1:50000/https/cdn.example.com/low/480p/1/v1/2/index.mpd";
+        let mpv_args: Vec<String> = mpv_command(dash_url, None, &[], false, None, None, None, None)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(mpv_args.contains(&"--ytdl=yes".to_string()));
+        assert!(!mpv_args.contains(&"--ytdl=no".to_string()));
+
+        let iina_dash_args: Vec<String> = mpv_command(
+            dash_url,
+            None,
+            &[("Cookie".to_string(), "a=b".to_string())],
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(iina_dash_args.contains(&"--mpv-ytdl=yes".to_string()));
+        assert!(!iina_dash_args.contains(&"--mpv-ytdl=no".to_string()));
+        assert!(
+            !iina_dash_args
+                .iter()
+                .any(|a| a.starts_with("--mpv-ytdl-raw-options-append="))
+        );
+    }
+    #[tokio::test]
+    async fn test_android_intent_commands_fallback_order() {
+        let _lock = ENV_LOCK.lock().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let bin_dir = temp_dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let termux_am = bin_dir.join("termux-am");
         let termux_open = bin_dir.join("termux-open");
@@ -1723,14 +1788,13 @@ mod tests {
 
         unsafe {
             std::env::set_var("TERMUX_VERSION", "0.118.0");
-            std::env::set_var("PREFIX", temp_dir.to_str().unwrap());
+            std::env::set_var("PREFIX", temp_dir.path().to_str().unwrap());
         }
         let commands = android_intent_commands("https://example.test/stream.m3u8", None, &[]);
         unsafe {
             std::env::remove_var("TERMUX_VERSION");
             std::env::remove_var("PREFIX");
         }
-        let _ = std::fs::remove_dir_all(&temp_dir);
 
         assert!(commands.len() >= 2);
         assert!(matches!(commands[0].0, AndroidOpener::TermuxAm(_)));
@@ -1793,7 +1857,7 @@ mod tests {
         assert!(args.iter().any(|a| a == "--referrer=https://4khdhub.one"));
         assert!(
             args.iter()
-                .any(|a| a == "--http-header-fields=Cookie: auth=token123")
+                .any(|a| a == "--http-header-fields-append=Cookie: auth=token123")
         );
         assert!(
             args.iter()
@@ -1802,31 +1866,30 @@ mod tests {
         assert!(!args.iter().any(|a| a.starts_with("--ytdl-raw-options=")));
     }
 
-    #[test]
-    fn test_detect_prioritizes_android_intent_on_termux() {
-        let temp_dir = std::env::temp_dir().join(format!("termux_test_{}", std::process::id()));
-        let bin_dir = temp_dir.join("bin");
+    #[tokio::test]
+    async fn test_detect_prioritizes_android_intent_on_termux() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let bin_dir = temp_dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let termux_am = bin_dir.join("termux-am");
         std::fs::write(&termux_am, "#!/bin/sh\nexit 0").unwrap();
-        let _lock = ENV_MUTEX.lock().unwrap();
+        let _lock = ENV_LOCK.lock().await;
         unsafe {
             std::env::set_var("TERMUX_VERSION", "0.118.0");
-            std::env::set_var("PREFIX", temp_dir.to_str().unwrap());
+            std::env::set_var("PREFIX", temp_dir.path().to_str().unwrap());
         }
         let detected = detect();
         unsafe {
             std::env::remove_var("TERMUX_VERSION");
             std::env::remove_var("PREFIX");
         }
-        let _ = std::fs::remove_dir_all(&temp_dir);
 
         assert!(!detected.is_empty());
         assert_eq!(detected[0], PlayerKind::AndroidIntent);
     }
 
     #[test]
-    fn test_windows_mpv_candidate_paths_comprehensive() {
+    fn test_windows_mpv_candidate_paths() {
         let home = PathBuf::from(r"C:\Users\TestUser");
         let candidates = windows_mpv_candidate_paths(
             Some(r"C:\Users\TestUser\AppData\Local"),
@@ -1850,12 +1913,12 @@ mod tests {
                 .any(|c| c.contains("mpv.net") && c.contains("mpvnet.exe"))
         );
         assert!(
-            candidates
+            !candidates
                 .iter()
                 .any(|c| c.contains("Downloads") && c.contains("mpv.exe"))
         );
         assert!(
-            candidates
+            !candidates
                 .iter()
                 .any(|c| c.contains("Desktop") && c.contains("mpv.exe"))
         );
@@ -1902,12 +1965,12 @@ mod tests {
                 .any(|c| c.contains("WinGet") && c.contains("vlc.exe"))
         );
         assert!(
-            candidates
+            !candidates
                 .iter()
                 .any(|c| c.contains("Downloads") && c.contains("vlc.exe"))
         );
         assert!(
-            candidates
+            !candidates
                 .iter()
                 .any(|c| c.contains("Desktop") && c.contains("vlc.exe"))
         );
@@ -1936,9 +1999,9 @@ mod tests {
         assert!(configured_executable("MOVIEBOX_VLC_PATH").is_none());
     }
 
-    #[test]
-    fn test_mpv_command_headers_and_arguments_assembly() {
-        let _lock = ENV_MUTEX.lock().unwrap();
+    #[tokio::test]
+    async fn test_mpv_command_headers_and_arguments_assembly() {
+        let _lock = ENV_LOCK.lock().await;
         let headers = vec![
             ("User-Agent".to_string(), "MovieBox-Tui/0.1.23".to_string()),
             ("Referer".to_string(), "https://upstream.cdn/".to_string()),
@@ -1977,7 +2040,8 @@ mod tests {
             &"--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5".to_string()
         ));
         assert!(
-            args.iter().any(|a| a.starts_with("--http-header-fields="))
+            args.iter()
+                .any(|a| a.starts_with("--http-header-fields-append="))
                 || args
                     .iter()
                     .any(|a| a.starts_with("--ytdl-raw-options-append="))
@@ -2021,9 +2085,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_has_graphical_display_detection() {
-        let _lock = ENV_MUTEX.lock().unwrap();
+    #[tokio::test]
+    async fn test_has_graphical_display_detection() {
+        let _lock = ENV_LOCK.lock().await;
         let orig_display = std::env::var("DISPLAY").ok();
         let orig_wayland = std::env::var("WAYLAND_DISPLAY").ok();
 
@@ -2218,9 +2282,9 @@ mod tests {
         assert!(!args.contains(&"--play-and-exit".to_string()));
     }
 
-    #[test]
-    fn test_mpv_command_keeps_open_invariants() {
-        let _lock = ENV_MUTEX.lock().unwrap();
+    #[tokio::test]
+    async fn test_mpv_command_keeps_open_invariants() {
+        let _lock = ENV_LOCK.lock().await;
         let cmd = mpv_command(
             "https://example.com/video.mkv",
             None,
@@ -2312,7 +2376,7 @@ mod tests {
     }
 
     #[test]
-    fn test_player_supports_headers_full_cross_platform_matrix() {
+    fn test_player_header_support() {
         let empty_headers: Vec<(String, String)> = Vec::new();
         let standard_headers = vec![
             ("User-Agent".to_string(), "MovieBox-UA".to_string()),
@@ -2337,5 +2401,35 @@ mod tests {
 
         assert!(supports_headers(PlayerKind::Iina, &empty_headers));
         assert!(supports_headers(PlayerKind::Iina, &standard_headers));
+    }
+
+    #[test]
+    fn test_configured_executable_with_config_resolves_flatpak_without_global_config() {
+        let cfg = crate::config::Config {
+            mpv_path: Some("flatpak run io.mpv.Mpv".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            configured_executable_with_config("MOVIEBOX_MPV_PATH", &cfg).as_deref(),
+            Some("flatpak run io.mpv.Mpv")
+        );
+        assert_eq!(
+            configured_executable_with_config("MOVIEBOX_VLC_PATH", &cfg),
+            None
+        );
+    }
+
+    #[test]
+    fn test_sanitize_header_pair_strips_crlf_and_optional_commas() {
+        assert_eq!(
+            sanitize_header_pair("X-Bad\r\nName!", "val\r\nue,\nnext\x00", false),
+            Some(("X-BadName".to_string(), "value,next".to_string()))
+        );
+        assert_eq!(
+            sanitize_header_pair("Cookie", "a=1, b=2\r\n", true),
+            Some(("Cookie".to_string(), "a=1 b=2".to_string()))
+        );
+        assert_eq!(sanitize_header_pair("!!!", "ok", false), None);
+        assert_eq!(sanitize_header_pair("Cookie", "\r\n\x07", false), None);
     }
 }

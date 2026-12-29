@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::models::BrowseMetrics;
-use crate::providers::Provider;
+use crate::providers::DynProvider;
 use crate::providers::bdix::circleftp::CircleFtpClient;
 use crate::providers::bdix::dhakaflix::client::DhakaFlixClient;
 use crate::providers::fourkhdhub::FourKHdHubClient;
@@ -11,13 +12,12 @@ use crate::providers::moviebox::client::MovieBoxClient;
 
 #[derive(Clone)]
 pub struct MovieBoxService {
+    providers: HashMap<ProviderKind, Arc<dyn DynProvider>>,
+    /// The desktop app and the engine call these two directly.
     pub client: MovieBoxClient,
     pub fourk_client: Option<FourKHdHubClient>,
-    pub circleftp_client: CircleFtpClient,
-    pub dhakaflix_client: DhakaFlixClient,
     pub addon_client: crate::providers::addons::AddonClient,
-    pub dramachi_client: crate::providers::dramachi::DramachiClient,
-    pub http_client: reqwest::Client,
+    http_client: reqwest::Client,
 }
 
 impl Default for MovieBoxService {
@@ -28,36 +28,77 @@ impl Default for MovieBoxService {
 
 impl MovieBoxService {
     pub fn new() -> Self {
-        let http_client = crate::net::http_client_builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
+        let http_client = crate::net::build_http_client(|| {
+            crate::net::http_client_builder().timeout(std::time::Duration::from_secs(15))
+        });
+
+        let moviebox_client = MovieBoxClient::new();
+        let fourk_client = match FourKHdHubClient::new() {
+            Ok(client) => Some(client),
+            Err(e) => {
+                log::warn!("4KHDHub provider disabled: {e}");
+                None
+            }
+        };
+        let circleftp_client = CircleFtpClient::new();
+        let dhakaflix_client = DhakaFlixClient::new();
+        let addon_client = crate::providers::addons::AddonClient::new();
+        let dramachi_client = crate::providers::dramachi::DramachiClient::new();
+
+        let mut providers: HashMap<ProviderKind, Arc<dyn DynProvider>> = HashMap::new();
+
+        let mb_arc = Arc::new(moviebox_client.clone());
+        providers.insert(ProviderKind::MovieBox, mb_arc);
+
+        if let Some(ref fourk) = fourk_client {
+            let fourk_arc = Arc::new(fourk.clone());
+            providers.insert(ProviderKind::FourKHdHub, fourk_arc);
+        }
+
+        let cf_arc = Arc::new(circleftp_client);
+        providers.insert(ProviderKind::BdixCircleFtp, cf_arc);
+
+        let df_arc = Arc::new(dhakaflix_client);
+        providers.insert(ProviderKind::BdixDhakaFlix, df_arc);
+
+        providers.insert(ProviderKind::Addons, Arc::new(addon_client.clone()));
+
+        let dramachi_arc = Arc::new(dramachi_client);
+        providers.insert(ProviderKind::Dramachi, dramachi_arc);
+
+        providers.insert(
+            ProviderKind::YouTube,
+            Arc::new(crate::providers::youtube::YouTubeProvider),
+        );
 
         Self {
-            client: MovieBoxClient::new(),
-            fourk_client: FourKHdHubClient::new().ok(),
-            circleftp_client: CircleFtpClient::new(),
-            dhakaflix_client: DhakaFlixClient::new(),
-            addon_client: crate::providers::addons::AddonClient::new(),
-            dramachi_client: crate::providers::dramachi::DramachiClient::new(),
+            providers,
+            client: moviebox_client,
+            fourk_client,
+            addon_client,
             http_client,
         }
     }
 
-    pub fn capabilities(&self, provider: ProviderKind) -> crate::providers::ProviderCapabilities {
-        match provider {
-            ProviderKind::MovieBox => Provider::capabilities(&self.client),
-            ProviderKind::FourKHdHub => self
-                .fourk_client
-                .as_ref()
-                .map(Provider::capabilities)
-                .unwrap_or_default(),
-            ProviderKind::BdixCircleFtp => Provider::capabilities(&self.circleftp_client),
-            ProviderKind::BdixDhakaFlix => Provider::capabilities(&self.dhakaflix_client),
-            ProviderKind::Addons => Provider::capabilities(&self.addon_client),
-            ProviderKind::Dramachi => Provider::capabilities(&self.dramachi_client),
-            ProviderKind::YouTube => Default::default(),
-        }
+    pub fn with_provider(mut self, provider: Arc<dyn DynProvider>) -> Self {
+        self.providers.insert(provider.id(), provider);
+        self
+    }
+
+    pub fn has_provider(&self, provider: ProviderKind) -> bool {
+        self.providers.contains_key(&provider)
+    }
+
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http_client
+    }
+
+    pub fn user_agent(&self) -> &str {
+        self.client.user_agent()
+    }
+
+    pub async fn init_moviebox(&self) -> Result<(), String> {
+        self.client.init().await.map_err(|e| e.to_string())
     }
 
     pub async fn suggest(&self, query: &str) -> Result<Vec<String>, String> {
@@ -75,24 +116,65 @@ impl MovieBoxService {
         query: &str,
         page: usize,
     ) -> Result<Vec<CatalogItem>, ProviderError> {
-        match provider {
-            ProviderKind::MovieBox => Provider::search(&self.client, query, page).await,
-            ProviderKind::FourKHdHub => {
-                let fourk = self.fourk_client.as_ref().ok_or_else(|| {
-                    ProviderError::Unavailable("4KHDHub is unavailable".to_string())
-                })?;
-                Provider::search(fourk, query, page).await
-            }
-            ProviderKind::BdixCircleFtp => {
-                Provider::search(&self.circleftp_client, query, page).await
-            }
-            ProviderKind::BdixDhakaFlix => {
-                Provider::search(&self.dhakaflix_client, query, page).await
-            }
-            ProviderKind::Addons => Provider::search(&self.addon_client, query, page).await,
-            ProviderKind::Dramachi => Provider::search(&self.dramachi_client, query, page).await,
-            ProviderKind::YouTube => crate::providers::youtube::search(query, page).await,
-        }
+        let adapter = self
+            .providers
+            .get(&provider)
+            .ok_or_else(|| ProviderError::Unavailable(format!("{provider:?} is unavailable")))?;
+        adapter.search(query, page).await
+    }
+
+    pub async fn episode_streams(
+        &self,
+        provider: ProviderKind,
+        id: &str,
+        season: usize,
+        episode: usize,
+    ) -> Result<Vec<crate::providers::models::Release>, ProviderError> {
+        let adapter = self
+            .providers
+            .get(&provider)
+            .ok_or_else(|| ProviderError::Unavailable(format!("{provider:?} is unavailable")))?;
+        adapter.episode_streams(id, season, episode).await
+    }
+
+    pub async fn resolve_fourk_release(
+        &self,
+        release: &crate::providers::models::Release,
+        intent: crate::providers::ResolutionIntent,
+    ) -> Result<crate::providers::models::PlaybackSource, ProviderError> {
+        let fourk = self.fourk_client.as_ref().ok_or_else(|| {
+            ProviderError::Unavailable("4KHDHub provider is unavailable".to_string())
+        })?;
+        fourk
+            .resolve_release(release, intent)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn fetch_addon_manifest(
+        &self,
+        url: &str,
+    ) -> Result<crate::providers::addons::AddonManifest, String> {
+        self.addon_client.fetch_manifest(url).await
+    }
+
+    pub async fn aggregate_addon_streams(
+        &self,
+        addons: &[crate::providers::addons::InstalledAddon],
+        id: &str,
+        season: usize,
+        episode: usize,
+        is_series: bool,
+    ) -> Result<(Vec<crate::providers::models::Release>, Vec<String>), String> {
+        crate::providers::addons::aggregate_streams(
+            &self.addon_client,
+            addons,
+            id,
+            season,
+            episode,
+            is_series,
+        )
+        .await
     }
 
     pub async fn fetch_addon_catalog(
@@ -100,12 +182,19 @@ impl MovieBoxService {
         manifest_url: &str,
         r#type: &str,
         catalog_id: &str,
+        extra: Option<&str>,
     ) -> Result<Vec<CatalogItem>, String> {
         let manifest_clone = manifest_url.to_string();
         let type_clone = r#type.to_string();
         let cat_id_clone = catalog_id.to_string();
+        let extra_clone = extra.map(str::to_string);
         if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || {
-            crate::cache::get_addon_catalog_cache_typed(&manifest_clone, &type_clone, &cat_id_clone)
+            crate::cache::get_addon_catalog_cache_typed(
+                &manifest_clone,
+                &type_clone,
+                &cat_id_clone,
+                extra_clone.as_deref(),
+            )
         })
         .await
         {
@@ -115,7 +204,7 @@ impl MovieBoxService {
         let base_url = crate::providers::addons::AddonClient::base_addon_url(manifest_url);
         let metas = self
             .addon_client
-            .fetch_catalog(&base_url, r#type, catalog_id, None)
+            .fetch_catalog(&base_url, r#type, catalog_id, extra)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -127,12 +216,14 @@ impl MovieBoxService {
         let manifest_clone = manifest_url.to_string();
         let type_clone = r#type.to_string();
         let cat_id_clone = catalog_id.to_string();
+        let extra_clone = extra.map(str::to_string);
         let items_clone = items.clone();
         tokio::task::spawn_blocking(move || {
             crate::cache::set_addon_catalog_cache_typed(
                 &manifest_clone,
                 &type_clone,
                 &cat_id_clone,
+                extra_clone.as_deref(),
                 &items_clone,
             );
         });
@@ -144,24 +235,11 @@ impl MovieBoxService {
         provider: ProviderKind,
         subject_id: &str,
     ) -> Result<MediaDetails, ProviderError> {
-        match provider {
-            ProviderKind::MovieBox => Provider::details(&self.client, subject_id).await,
-            ProviderKind::FourKHdHub => {
-                let fourk = self.fourk_client.as_ref().ok_or_else(|| {
-                    ProviderError::Unavailable("4KHDHub is unavailable".to_string())
-                })?;
-                Provider::details(fourk, subject_id).await
-            }
-            ProviderKind::BdixCircleFtp => {
-                Provider::details(&self.circleftp_client, subject_id).await
-            }
-            ProviderKind::BdixDhakaFlix => {
-                Provider::details(&self.dhakaflix_client, subject_id).await
-            }
-            ProviderKind::Addons => Provider::details(&self.addon_client, subject_id).await,
-            ProviderKind::Dramachi => Provider::details(&self.dramachi_client, subject_id).await,
-            ProviderKind::YouTube => crate::providers::youtube::details(subject_id).await,
-        }
+        let adapter = self
+            .providers
+            .get(&provider)
+            .ok_or_else(|| ProviderError::Unavailable(format!("{provider:?} is unavailable")))?;
+        adapter.details(subject_id).await
     }
 
     pub async fn homepage(
@@ -181,13 +259,6 @@ impl MovieBoxService {
             .await
             .map_err(|e| e.to_string())?;
         Ok(crate::providers::moviebox::adapt::moviebox_homepage_json_to_catalog(&payload))
-    }
-
-    pub async fn fetch_collection_resolutions(&self, subject_id: &str) -> Result<Vec<u32>, String> {
-        self.client
-            .fetch_collection_resolutions(subject_id)
-            .await
-            .map_err(|e| e.to_string())
     }
 
     pub async fn get_ext_captions(
@@ -215,7 +286,9 @@ impl MovieBoxService {
         let mut all_captions = Vec::new();
         let mut seen_urls = std::collections::HashSet::new();
 
-        let primary_fut = self.client.get_ext_captions(subject_id, resource_id);
+        let primary_fut = self
+            .client
+            .get_ext_captions(subject_id, resource_id);
         let mut sibling_futs = Vec::new();
         for sib in sibling_ids.iter().take(3) {
             if !sib.is_empty() && sib != subject_id {
@@ -260,28 +333,34 @@ impl MovieBoxService {
 
         let (primary_res, sibling_results) =
             tokio::join!(primary_fut, futures::future::join_all(sibling_futs));
-        if let Ok(payload) = primary_res {
-            Self::append_unique_captions(
-                &mut all_captions,
-                &mut seen_urls,
-                crate::providers::moviebox::adapt::captions_json_to_options(&payload),
-            );
-        }
+        let primary_err = match primary_res {
+            Ok(payload) => {
+                Self::append_unique_captions(
+                    &mut all_captions,
+                    &mut seen_urls,
+                    crate::providers::moviebox::adapt::captions_json_to_options(&payload),
+                );
+                None
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        let siblings_complete =
+            sibling_ids.is_empty() || sibling_results.iter().all(|r| !r.is_empty());
         for res in sibling_results {
             Self::append_unique_captions(&mut all_captions, &mut seen_urls, res);
         }
         let mut deduplicated: Vec<crate::providers::models::SubtitleOption> = Vec::new();
         let mut seen_languages = std::collections::HashSet::new();
         for sub in all_captions {
-            let sanitized_lang = crate::util::text::sanitize_language_label(&sub.name);
+            let sanitized_lang = crate::tui::text::sanitize_language_label(&sub.name);
             if seen_languages.insert(sanitized_lang) {
                 deduplicated.push(sub);
             }
         }
 
         deduplicated.sort_by(|a, b| {
-            let clean_a = crate::util::text::sanitize_language_label(&a.name);
-            let clean_b = crate::util::text::sanitize_language_label(&b.name);
+            let clean_a = crate::tui::text::sanitize_language_label(&a.name);
+            let clean_b = crate::tui::text::sanitize_language_label(&b.name);
             if clean_a.eq_ignore_ascii_case("english") {
                 std::cmp::Ordering::Less
             } else if clean_b.eq_ignore_ascii_case("english") {
@@ -290,13 +369,24 @@ impl MovieBoxService {
                 clean_a.cmp(&clean_b)
             }
         });
-        if !subject_id.is_empty() && !resource_id.is_empty() && !deduplicated.is_empty() {
+        if !subject_id.is_empty()
+            && !resource_id.is_empty()
+            && !deduplicated.is_empty()
+            && primary_err.is_none()
+            && siblings_complete
+        {
             let sid = subject_id.to_string();
             let rid = resource_id.to_string();
             let to_cache = deduplicated.clone();
             tokio::task::spawn_blocking(move || {
                 crate::cache::set_captions_cache_typed(&sid, &rid, &to_cache);
             });
+        }
+
+        if deduplicated.is_empty()
+            && let Some(err) = primary_err
+        {
+            return Err(err);
         }
 
         Ok(deduplicated)
@@ -314,6 +404,13 @@ impl MovieBoxService {
         }
     }
     pub async fn fetch_poster_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        if !crate::proxy::is_safe_proxy_url(url) {
+            log::warn!(
+                "blocked poster fetch to unsafe URL host: {}",
+                crate::logging::sanitize_url(url)
+            );
+            return None;
+        }
         const MAX_POSTER_BYTES: usize = 5 * 1024 * 1024;
         let mut response = self
             .http_client
@@ -353,24 +450,60 @@ impl MovieBoxService {
         id: &str,
         url: &str,
     ) -> Option<Arc<image::DynamicImage>> {
+        self.fetch_and_decode_cached_poster_cancellable(namespace, id, Some(url), None)
+            .await
+    }
+
+    pub async fn fetch_and_decode_cached_poster_cancellable(
+        &self,
+        namespace: &str,
+        id: &str,
+        url: Option<&str>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Arc<image::DynamicImage>> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
         let ns = namespace.to_string();
         let id_owned = id.to_string();
         if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || {
             crate::cache::get_namespaced_image_cache(&ns, &id_owned)
         })
         .await
-            && let Some(img) = decode_poster(bytes).await
         {
-            return Some(img);
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return None;
+            }
+            let upgrade_cache = bytes.len() > 256 * 1024;
+            if let Some((img, compact)) =
+                decode_poster_internal(Arc::from(bytes), upgrade_cache).await
+            {
+                if let Some(compact_bytes) = compact {
+                    let ns = namespace.to_string();
+                    let id_owned = id.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        crate::cache::set_namespaced_image_cache(&ns, &id_owned, &compact_bytes);
+                    });
+                }
+                return Some(img);
+            }
+        }
+        let url = url.filter(|u| !u.is_empty())?;
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
         }
         let bytes = Arc::<[u8]>::from(self.fetch_poster_bytes(url).await?);
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
+        let (img, compact) = decode_poster_internal(Arc::clone(&bytes), true).await?;
         let ns = namespace.to_string();
         let id_owned = id.to_string();
-        let bytes_for_cache = Arc::clone(&bytes);
         tokio::task::spawn_blocking(move || {
-            crate::cache::set_namespaced_image_cache(&ns, &id_owned, &bytes_for_cache);
+            let to_store = compact.as_deref().unwrap_or(&bytes);
+            crate::cache::set_namespaced_image_cache(&ns, &id_owned, to_store);
         });
-        decode_poster_arc(bytes).await
+        Some(img)
     }
 
     pub async fn download_subtitle_file(
@@ -379,37 +512,7 @@ impl MovieBoxService {
         headers: &[(String, String)],
         preferred_filename: Option<&str>,
     ) -> Result<PathBuf, String> {
-        let mut request = self.http_client.get(url);
-        let sub_host = crate::proxy::extract_host_authority(url);
-        let referer_host = headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
-            .and_then(|(_, val)| crate::proxy::extract_host_authority(val));
-        let same_host = sub_host.is_some() && sub_host == referer_host;
-        for (name, value) in headers {
-            if crate::proxy::should_forward_header(same_host, name) {
-                request = request.header(name.as_str(), value.as_str());
-            }
-        }
-
-        let response = tokio::time::timeout(std::time::Duration::from_secs(8), request.send())
-            .await
-            .map_err(|_| "timed out".to_string())?
-            .map_err(|e| {
-                if e.is_timeout() {
-                    "timed out".to_string()
-                } else {
-                    "connection failed".to_string()
-                }
-            })?;
-        if !response.status().is_success() {
-            return Err(format!("HTTP {}", response.status().as_u16()));
-        }
-
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| "read error".to_string())?;
+        let bytes = fetch_subtitle_bytes(&self.http_client, url, headers, 8).await?;
 
         let extension = subtitle_extension_from_url(url);
         let base_dir = resolve_subtitle_dir();
@@ -439,34 +542,156 @@ impl MovieBoxService {
     }
 }
 
-pub async fn decode_poster(bytes: Vec<u8>) -> Option<Arc<image::DynamicImage>> {
-    tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
-        const MAX_DIM: u32 = 512;
-        let downscaled = if img.width().max(img.height()) <= MAX_DIM {
-            img
-        } else {
-            img.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Triangle)
-        };
-        Some(Arc::new(downscaled))
+pub async fn fetch_subtitle_bytes(
+    http_client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let mut request = http_client.get(url);
+    let sub_host = crate::proxy::extract_host_authority(url);
+    let referer_host = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+        .and_then(|(_, val)| crate::proxy::extract_host_authority(val));
+    let same_host = sub_host.is_some() && sub_host == referer_host;
+    for (name, value) in headers {
+        if crate::proxy::should_forward_header(same_host, name) {
+            request = request.header(name.as_str(), value.as_str());
+        }
+    }
+
+    if !crate::proxy::is_safe_proxy_url(url) {
+        return Err("blocked unsafe URL".to_string());
+    }
+    const MAX_SUBTITLE_BYTES: usize = 20 * 1024 * 1024;
+    let body = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+        let response = request.send().await.map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status().as_u16()));
+        }
+        crate::net::read_capped(response, MAX_SUBTITLE_BYTES).await
     })
     .await
-    .ok()?
+    .map_err(|_| "timed out".to_string())?
+    .map_err(|e| {
+        if e.contains("exceeds") {
+            "subtitle too large".to_string()
+        } else if e.starts_with("HTTP ") {
+            e
+        } else if e.contains("timed out") || e.contains("timeout") {
+            "timed out".to_string()
+        } else {
+            "connection failed".to_string()
+        }
+    })?;
+    Ok(body)
+}
+
+type PosterDecodeResult = Option<(Arc<image::DynamicImage>, Option<Vec<u8>>)>;
+
+struct PosterDecodeJob {
+    bytes: Arc<[u8]>,
+    reencode: bool,
+    tx: tokio::sync::oneshot::Sender<PosterDecodeResult>,
+}
+
+static POSTER_DECODER_TX: std::sync::LazyLock<tokio::sync::mpsc::UnboundedSender<PosterDecodeJob>> =
+    std::sync::LazyLock::new(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PosterDecodeJob>();
+        let _ = std::thread::Builder::new()
+            .name("poster-decode".to_string())
+            .spawn(move || {
+                while let Some(job) = rx.blocking_recv() {
+                    let result = decode_poster_blocking(&job.bytes, job.reencode);
+                    let _ = job.tx.send(result);
+                }
+            });
+        tx
+    });
+
+pub async fn decode_poster(bytes: Vec<u8>) -> Option<Arc<image::DynamicImage>> {
+    decode_poster_arc(Arc::from(bytes)).await
 }
 
 async fn decode_poster_arc(bytes: Arc<[u8]>) -> Option<Arc<image::DynamicImage>> {
-    tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
-        const MAX_DIM: u32 = 512;
-        let downscaled = if img.width().max(img.height()) <= MAX_DIM {
-            img
-        } else {
-            img.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Triangle)
-        };
-        Some(Arc::new(downscaled))
-    })
-    .await
-    .ok()?
+    decode_poster_internal(bytes, false)
+        .await
+        .map(|(img, _)| img)
+}
+
+async fn decode_poster_internal(bytes: Arc<[u8]>, reencode: bool) -> PosterDecodeResult {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if POSTER_DECODER_TX
+        .send(PosterDecodeJob {
+            bytes,
+            reencode,
+            tx,
+        })
+        .is_err()
+    {
+        return None;
+    }
+    rx.await.ok().flatten()
+}
+
+fn encode_compact_poster(img: &image::DynamicImage) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if img.color().has_alpha() {
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .ok()?;
+    } else {
+        let rgb = img.to_rgb8();
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88);
+        image::ImageEncoder::write_image(
+            encoder,
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn decode_poster_blocking(bytes: &[u8], reencode: bool) -> PosterDecodeResult {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    let cursor = std::io::Cursor::new(bytes);
+    let mut reader = image::ImageReader::new(cursor).with_guessed_format().ok()?;
+    reader.limits(limits);
+    let img = match reader.decode() {
+        Ok(img) => img,
+        Err(e) => {
+            log::warn!("poster decode rejected ({} bytes): {e}", bytes.len());
+            return None;
+        }
+    };
+    const MAX_DIM: u32 = 512;
+    const PRESCALE_DIM: u32 = 1024;
+    let max_side = img.width().max(img.height());
+    let downscaled = if max_side <= MAX_DIM {
+        img
+    } else if max_side > PRESCALE_DIM {
+        let coarse = img.resize(
+            PRESCALE_DIM,
+            PRESCALE_DIM,
+            image::imageops::FilterType::Nearest,
+        );
+        drop(img);
+        coarse.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Triangle)
+    } else {
+        img.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Triangle)
+    };
+    let compact_bytes = if reencode && max_side > MAX_DIM {
+        encode_compact_poster(&downscaled)
+    } else {
+        None
+    };
+    Some((Arc::new(downscaled), compact_bytes))
 }
 
 pub fn metric_value(item: &serde_json::Value, keys: &[&str]) -> Option<f64> {
@@ -600,8 +825,8 @@ pub fn find_matching_resource_item(
         let parse_num = |k: &str| -> Option<usize> {
             item.get(k).and_then(|v| {
                 v.as_u64()
-                    .map(|n| n as usize)
-                    .or_else(|| v.as_i64().map(|n| n as usize))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .or_else(|| v.as_i64().and_then(|n| usize::try_from(n).ok()))
                     .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
             })
         };
@@ -622,11 +847,21 @@ mod tests {
         img.write_to(&mut buffer, image::ImageFormat::Png).unwrap();
         let bytes = buffer.into_inner();
 
-        let decoded = decode_poster(bytes).await.unwrap();
+        let decoded = decode_poster(bytes.clone()).await.unwrap();
         assert!(decoded.width() <= 512);
         assert!(decoded.height() <= 512);
         assert_eq!(decoded.width(), 512);
         assert_eq!(decoded.height(), 384);
+
+        let (re_img, compact) = decode_poster_internal(Arc::from(bytes), true)
+            .await
+            .unwrap();
+        assert_eq!(re_img.width(), 512);
+        let compact_bytes = compact.expect("oversized image should emit compact bytes");
+        assert!(!compact_bytes.is_empty());
+        let re_decoded = decode_poster(compact_bytes).await.unwrap();
+        assert_eq!(re_decoded.width(), 512);
+        assert_eq!(re_decoded.height(), 384);
     }
 
     #[test]
@@ -711,5 +946,123 @@ mod tests {
             subtitle_extension_from_url("https://cdn.example.com/subs/unknown?format=text"),
             "srt"
         );
+    }
+
+    #[tokio::test]
+    async fn test_service_dispatches_through_injected_provider_adapter() {
+        struct FakeMovieBoxProvider;
+
+        impl crate::providers::Provider for FakeMovieBoxProvider {
+            fn id(&self) -> ProviderKind {
+                ProviderKind::MovieBox
+            }
+
+            async fn search(
+                &self,
+                query: &str,
+                page: usize,
+            ) -> Result<Vec<CatalogItem>, ProviderError> {
+                Ok(vec![CatalogItem {
+                    id: crate::providers::models::ProviderMediaId {
+                        provider: ProviderKind::MovieBox,
+                        value: format!("fake-{query}-{page}"),
+                    },
+                    title: format!("Fake {query}"),
+                    year: Some("2026".to_string()),
+                    media_type: crate::providers::models::MediaType::Movie,
+                    poster_url: None,
+                    season_count: None,
+                }])
+            }
+
+            async fn details(&self, id: &str) -> Result<MediaDetails, ProviderError> {
+                Ok(MediaDetails {
+                    id: crate::providers::models::ProviderMediaId {
+                        provider: ProviderKind::MovieBox,
+                        value: id.to_string(),
+                    },
+                    title: "Fake Detail".to_string(),
+                    media_type: crate::providers::models::MediaType::Movie,
+                    year: None,
+                    description: None,
+                    tagline: None,
+                    imdb_rating: None,
+                    director: None,
+                    stars: None,
+                    prints: None,
+                    audios: None,
+                    poster_url: None,
+                    duration: None,
+                    genres: Vec::new(),
+                    seasons: Vec::new(),
+                    dubs: Vec::new(),
+                })
+            }
+        }
+
+        let service = MovieBoxService::new().with_provider(Arc::new(FakeMovieBoxProvider));
+        let results = service
+            .search_typed(ProviderKind::MovieBox, "matrix", 2)
+            .await
+            .expect("search should succeed");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id.value, "fake-matrix-2");
+
+        let details = service
+            .details_typed(ProviderKind::MovieBox, "fake-matrix-2")
+            .await
+            .expect("details should succeed");
+        assert_eq!(details.title, "Fake Detail");
+    }
+
+    #[tokio::test]
+    async fn test_service_dispatches_through_injected_release_provider() {
+        struct FakeReleaseProvider;
+
+        impl crate::providers::Provider for FakeReleaseProvider {
+            fn id(&self) -> ProviderKind {
+                ProviderKind::Dramachi
+            }
+
+            async fn search(
+                &self,
+                _query: &str,
+                _page: usize,
+            ) -> Result<Vec<CatalogItem>, ProviderError> {
+                Ok(Vec::new())
+            }
+
+            async fn details(&self, _id: &str) -> Result<MediaDetails, ProviderError> {
+                Err(ProviderError::NotFound)
+            }
+
+            async fn episode_streams(
+                &self,
+                id: &str,
+                season: usize,
+                episode: usize,
+            ) -> Result<Vec<crate::providers::models::Release>, ProviderError> {
+                Ok(vec![crate::providers::models::Release {
+                    provider: ProviderKind::Dramachi,
+                    filename: format!("{id}-S{season:02}E{episode:02}.mp4"),
+                    quality: Some("1080p".to_string()),
+                    codec: None,
+                    language: None,
+                    size_bytes: None,
+                    season: Some(season),
+                    episode: Some(episode),
+                    mirrors: Vec::new(),
+                    resource_id: None,
+                }])
+            }
+        }
+
+        let service = MovieBoxService::new().with_provider(Arc::new(FakeReleaseProvider));
+        let releases = service
+            .episode_streams(ProviderKind::Dramachi, "drama-1", 1, 3)
+            .await
+            .expect("episode_streams should succeed");
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].filename, "drama-1-S01E03.mp4");
     }
 }
