@@ -41,10 +41,16 @@ git remote add gui https://github.com/BibhasAdh/MovieBox-Gui
 AniStream hosts no content. It plays links from third-party sources and from
 playlists you add. You are responsible for having the right to watch them.
 
+## Special thanks
+
+A special thanks to [BibhasAdh](https://github.com/BibhasAdh), who built
+[MovieBox-Gui](https://github.com/BibhasAdh/MovieBox-Gui), the desktop app that
+AniStream is built on. The interface, the built-in player and the Windows
+installer setup all started there.
+
 ## Credits and license
 
-Built on [MovieBox-TUI](https://github.com/mesamirh/MovieBox-TUI) by its
-contributors and the [MovieBox-Gui](https://github.com/BibhasAdh/MovieBox-Gui)
-desktop app by BibhasAdh.
+- [MovieBox-Gui](https://github.com/BibhasAdh/MovieBox-Gui) by BibhasAdh: the desktop app
+- [MovieBox-TUI](https://github.com/mesamirh/MovieBox-TUI) by mesamirh and contributors: the sources and playback core underneath
 
 Licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
