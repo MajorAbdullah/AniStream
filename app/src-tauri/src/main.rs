@@ -3,6 +3,7 @@
 mod commands;
 mod dash;
 mod sources;
+mod update;
 mod external;
 mod mpv;
 mod party;
@@ -184,6 +185,10 @@ fn main() {
             commands::party_status,
             commands::live_movies_schedule,
             commands::live_movies_prepare,
+            update::update_status,
+            update::update_check,
+            update::update_build,
+            update::update_install,
         ])
         .build(tauri::generate_context!())
         .expect("failed to run the application")

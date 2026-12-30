@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type Config } from "../lib/api";
+  import { api, type Config, type UpdateFound, type UpdateStatus } from "../lib/api";
 
   const toggles = [
     ["moviebox_enabled", "MovieBox"],
@@ -24,6 +24,47 @@
   };
 
   const save = () => api.saveConfig($state.snapshot(config) as Config);
+
+  let update = $state.raw<UpdateStatus | null>(null);
+  let found = $state.raw<UpdateFound | null>(null);
+  let checking = $state(false);
+  let updateError = $state("");
+  let poll: ReturnType<typeof setInterval> | undefined;
+
+  // Follows a build, which carries on even if this page is left.
+  async function refresh() {
+    update = await api.updateStatus();
+    clearInterval(poll);
+    poll = update.running ? setInterval(refresh, 2000) : undefined;
+  }
+
+  async function check() {
+    checking = true;
+    updateError = "";
+    try {
+      found = await api.updateCheck();
+    } catch (e) {
+      updateError = String(e);
+    }
+    checking = false;
+  }
+
+  async function run(action: () => Promise<void>) {
+    updateError = "";
+    try {
+      await action();
+      await refresh();
+    } catch (e) {
+      updateError = String(e);
+    }
+  }
+
+  const newer = $derived(!!found && (!!found.new_version || found.changes.length > 0));
+
+  onMount(() => {
+    refresh().catch((e) => (updateError = String(e)));
+    return () => clearInterval(poll);
+  });
 
   onMount(async () => {
     [config, players] = await Promise.all([api.config(), api.externalPlayers()]);
@@ -54,6 +95,36 @@
       {/each}
     </div>
 
+    {#if update?.supported}
+      <h2>Updates</h2>
+      <div class="card updates">
+        {#if update.running}
+          <p>{update.step || "Starting"}…</p>
+          <p class="muted">You can keep using the app.</p>
+        {:else if update.ready}
+          <p>The update is ready.</p>
+          <button class="primary" onclick={() => run(api.updateInstall)}>Restart to finish</button>
+        {:else}
+          {#if found}
+            {#if newer}
+              <p>{found.new_version ? `Version ${found.new_version} is available (you have ${found.version}).` : "The desktop app has new changes."}</p>
+              <ul class="muted">
+                {#each found.changes as change}<li>{change}</li>{/each}
+              </ul>
+              <p class="muted">Updating downloads this code from GitHub and builds it on your Mac.</p>
+            {:else}
+              <p>You have the latest version ({found.version}).</p>
+            {/if}
+          {/if}
+          <div class="row">
+            {#if newer}<button class="primary" onclick={() => run(api.updateBuild)}>Update</button>{/if}
+            <button disabled={checking} onclick={check}>{checking ? "Checking…" : "Check for updates"}</button>
+          </div>
+        {/if}
+        {#if updateError || update.error}<p class="error">{updateError || update.error}</p>{/if}
+      </div>
+    {/if}
+
     <h2>Download folder</h2>
     <div class="row">
       <input
@@ -71,4 +142,7 @@
   h2:first-child { margin-top: 0; }
   .card { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
   .item { min-height: 48px; padding: 8px 16px; cursor: pointer; }
+  .updates { padding: 14px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+  .updates p, .updates ul, .updates .row { margin: 0; }
+  .updates ul { padding-left: 18px; font-size: 13px; }
 </style>

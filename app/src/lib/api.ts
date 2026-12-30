@@ -59,6 +59,20 @@ export interface Download {
   status: string;
 }
 export interface Addon { manifest_url: string; name: string; version: string | null; enabled: boolean }
+export interface UpdateStatus {
+  supported: boolean;
+  running: boolean;
+  ready: boolean;
+  step: string;
+  error: string;
+}
+
+export interface UpdateFound {
+  version: string;
+  new_version: string | null;
+  changes: string[];
+}
+
 export interface Channel {
   id: string;
   name: string;
@@ -174,6 +188,10 @@ export const api = {
   savePlaylists: (playlists: string[]) => invoke<void>("tv_playlists_set", { playlists }),
   channels: () => invoke<{ channels: Channel[]; failed: number }>("tv_channels"),
   checkChannels: (links: { url: string; headers: [string, string][] }[]) => invoke<string[]>("tv_check", { links }),
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  updateCheck: () => invoke<UpdateFound>("update_check"),
+  updateBuild: () => invoke<void>("update_build"),
+  updateInstall: () => invoke<void>("update_install"),
   partyStatus: () => invoke<Party>("party_status"),
   partyJoin: (server: string, room: string, name: string) => invoke<void>("party_join", { server, room, name }),
   partyLeave: () => invoke<void>("party_leave"),
