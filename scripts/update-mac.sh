@@ -12,10 +12,9 @@ main() {
   command=$1 repo=$2 cache=$3
   # Apps opened from Finder get a short PATH.
   PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin"
-  if ! command -v npm >/dev/null; then
-    node=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)
-    PATH="$PATH:$node"
-  fi
+  # Prefer nvm's Node: a Homebrew one can be left broken by an upgrade.
+  node=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)
+  [ -z "$node" ] || PATH="$node:$PATH"
   export PATH GIT_TERMINAL_PROMPT=0
   mkdir -p "$cache"
 
