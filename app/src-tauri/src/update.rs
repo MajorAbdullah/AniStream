@@ -81,7 +81,7 @@ pub fn update_status(app: AppHandle) -> Result<Status, String> {
             .to_string()
     };
     let running = running(&cache);
-    let ready = !running && cache.join("staged/MovieBox.app").is_dir();
+    let ready = !running && cache.join("staged/AniStream.app").is_dir();
     let step = last("STEP ");
     let mut error = last("FAILED ");
     if error.is_empty() && !running && !ready && !step.is_empty() && step != "Ready" {
@@ -139,7 +139,7 @@ pub fn update_build(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn update_install(app: AppHandle) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    // MovieBox.app/Contents/MacOS/moviebox-gui
+    // AniStream.app/Contents/MacOS/anistream
     let bundle = exe
         .ancestors()
         .nth(3)

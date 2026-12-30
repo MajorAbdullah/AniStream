@@ -1,8 +1,8 @@
 [package]
-name = "moviebox-gui"
+name = "anistream"
 version = "0.1.30"
 edition = "2024"
-description = "Desktop client for MovieBox with a built-in player."
+description = "Movies, series and live TV with a built-in player."
 license = "MIT OR Apache-2.0"
 publish = false
 

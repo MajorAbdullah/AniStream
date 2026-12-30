@@ -282,7 +282,7 @@ pub async fn play(app: AppHandle, state: State<'_, AppState>, request: PlayReque
     let window = match app.get_webview_window("player") {
         Some(window) => window,
         None => WebviewWindowBuilder::new(&app, "player", WebviewUrl::App("index.html".into()))
-            .title("MovieBox Player")
+            .title("AniStream Player")
             .inner_size(1100.0, 640.0)
             .transparent(true)
             .build()

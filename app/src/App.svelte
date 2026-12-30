@@ -3,6 +3,7 @@
   import { onMount, tick } from "svelte";
   import { api, type Party as PartyStatus, type PartyTitle, type Target } from "./lib/api";
   import Icon from "./lib/Icon.svelte";
+  import logo from "./assets/logo.svg";
   import Addons from "./views/Addons.svelte";
   import Browse from "./views/Browse.svelte";
   import Details from "./views/Details.svelte";
@@ -103,7 +104,7 @@
 <svelte:window onkeydown={key} onclick={() => ((menu = false), (suggestions = []))} />
 
 <header class:solid={scrolled}>
-  <button class="brand" onclick={() => go("Home")}><span><Icon name="play" size={12} filled /></span>moviebox</button>
+  <button class="brand" onclick={() => go("Home")}><img src={logo} alt="" />AniStream</button>
 
   <nav>
     {#each main as name}
@@ -186,7 +187,7 @@
   }
   header.solid { background: #0a0909f2; }
   .brand, .brand:hover:not(:disabled) { padding: 0; border: 0; background: transparent; font: 700 20px var(--display); gap: 10px; }
-  .brand span { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: var(--accent); }
+  .brand img { width: 30px; height: 30px; }
   nav { display: flex; flex: 1; min-width: 0; gap: 2px; }
   .link, .link:hover:not(:disabled) { background: transparent; border: 0; padding: 0 12px; gap: 4px; color: #ffffffb0; }
   .link:hover:not(:disabled), .link.active { color: #fff; }

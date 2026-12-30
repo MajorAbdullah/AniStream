@@ -34,13 +34,16 @@ version_of() {
   git -C "$repo" show "$1:Cargo.toml" | awk -F'"' '/^version/ { print $2; exit }'
 }
 
-# Releases of the terminal app, and the desktop app's own main branch.
+# Releases of the terminal app, and the main branch of the desktop app this
+# one is based on, kept in the `gui` remote.
 fetch() {
+  gui=gui
+  git -C "$repo" remote get-url gui >/dev/null 2>&1 || gui=origin
   tag=$(git -C "$repo" ls-remote --tags --refs upstream 'v*' | awk -F/ '{ print $3 }' \
     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
   [ -n "$tag" ] || fail "Could not reach GitHub."
   git -C "$repo" fetch -q --no-tags upstream "+refs/tags/$tag:refs/updater/tui" || fail "Could not download the new release."
-  git -C "$repo" fetch -q --no-tags origin "+HEAD:refs/updater/app" || fail "Could not download the desktop app's changes."
+  git -C "$repo" fetch -q --no-tags "$gui" "+HEAD:refs/updater/app" || fail "Could not download the desktop app's changes."
 }
 
 is_new() {
@@ -86,11 +89,16 @@ build() {
 
   step "Combining the new code with your changes"
   for ref in refs/updater/tui refs/updater/app; do
-    if ! git -C "$cache/src" merge -q --no-edit "$ref"; then
-      clashes=$(git -C "$cache/src" diff --name-only --diff-filter=U | tr '\n' ' ')
+    git -C "$cache/src" merge-base --is-ancestor "$ref" HEAD && continue
+    git -C "$cache/src" merge -q --no-ff --no-commit "$ref" >/dev/null 2>&1
+    # The README is this app's own.
+    git -C "$cache/src" checkout -q HEAD -- README.md
+    clashes=$(git -C "$cache/src" diff --name-only --diff-filter=U | tr '\n' ' ')
+    if [ -n "$clashes" ]; then
       git -C "$cache/src" merge --abort
-      fail "The new code clashes with your changes, so nothing was changed. Ask Claude to merge it. Files: $clashes"
+      fail "The new code clashes with this app's changes, so nothing was changed. It needs merging by hand: $clashes"
     fi
+    git -C "$cache/src" commit -q --no-edit || fail "Could not combine the new code."
   done
 
   # Reusing the build folder saves compiling every dependency again.
@@ -106,14 +114,14 @@ build() {
   git -C "$repo" merge -q --ff-only "$built" || fail "The source changed while building. Try again."
   rm -rf "$cache/staged"
   mkdir -p "$cache/staged"
-  ditto "$CARGO_TARGET_DIR/release/bundle/macos/MovieBox.app" "$cache/staged/MovieBox.app" \
+  ditto "$CARGO_TARGET_DIR/release/bundle/macos/AniStream.app" "$cache/staged/AniStream.app" \
     || fail "Could not keep the built app."
   step "Ready"
 }
 
 install_app() {
   app=$1 pid=$2
-  new="$cache/staged/MovieBox.app"
+  new="$cache/staged/AniStream.app"
   [ -d "$new" ] || fail "There is no built update."
   case $app in *.app) ;; *) fail "This is not an installed app." ;; esac
   kill "$pid"
