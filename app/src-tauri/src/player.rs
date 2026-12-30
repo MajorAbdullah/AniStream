@@ -112,7 +112,7 @@ pub struct Media {
     pub start_seconds: Option<u64>,
     /// Set for a scheduled showing.
     pub live: Option<Live>,
-    /// Played instead of the address when set, for DASH streams on macOS.
+    /// Played instead of the address when set, for DASH streams.
     pub edit_list: Option<String>,
 }
 

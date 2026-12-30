@@ -276,7 +276,7 @@ pub async fn play(app: AppHandle, state: State<'_, AppState>, request: PlayReque
     }
     // Give mpv the full timeline of a DASH stream up front. See `dash`.
     let edit_list = match &proxy {
-        Some((url, _)) if cfg!(target_os = "macos") && is_dash_url(url) => edit_list(url).await,
+        Some((url, _)) if is_dash_url(url) => edit_list(url).await,
         _ => None,
     };
     let window = match app.get_webview_window("player") {

@@ -185,13 +185,20 @@ async fn inspect_manifest(url: &str, headers: &[(String, String)]) -> Option<Fou
     })
 }
 
-/// ffprobe comes with the ffmpeg that mpv is built on. Without it the label stays.
+/// ffprobe comes with ffmpeg, and the Windows installer carries it. Without it
+/// the label stays.
 fn inspect_file(url: &str, headers: &[(String, String)]) -> Option<Found> {
     let headers: String = headers
         .iter()
         .map(|(name, value)| format!("{name}: {value}\r\n"))
         .collect();
     let mut command = std::process::Command::new("ffprobe");
+    // Without this Windows flashes a console window for every file.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut command,
+        moviebox_tui::player::CREATE_NO_WINDOW,
+    );
     command.args(["-v", "error", "-rw_timeout", "8000000"]);
     if !headers.is_empty() {
         command.args(["-headers", &headers]);
