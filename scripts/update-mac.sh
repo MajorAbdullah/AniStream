@@ -94,6 +94,8 @@ build() {
     # The README and the contributor pages are this app's own.
     git -C "$cache/src" checkout -q HEAD -- README.md CONTRIBUTING.md \
       .github/ISSUE_TEMPLATE .github/pull_request_template.md
+    # Automatic dependency updates stay switched off.
+    git -C "$cache/src" rm -qf --ignore-unmatch .github/dependabot.yml >/dev/null
     clashes=$(git -C "$cache/src" diff --name-only --diff-filter=U | tr '\n' ' ')
     if [ -n "$clashes" ]; then
       git -C "$cache/src" merge --abort
