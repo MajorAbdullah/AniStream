@@ -17,4 +17,4 @@ export LC_ALL=en_US.UTF-8
 # The project links the C runtime statically already (.cargo/config.toml);
 # Tauri's own setting for it clashes with that when cross-compiling.
 npm run tauri build -- --runner cargo-xwin --target x86_64-pc-windows-msvc \
-  --config '{"build":{"windows":{"staticVCRuntime":false}}}'
+  --config '{"build":{"windows":{"staticVCRuntime":false}}}' "$@"

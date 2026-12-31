@@ -1,94 +1,61 @@
-# Contributing to MovieBox-Tui
+# Contributing to AniStream
 
-Thanks for taking the time to contribute. Bug reports, ideas, docs improvements, and pull requests are all welcome.
+Bug reports, ideas and pull requests are welcome.
 
-If you're planning a large or breaking change, please open an issue first so we can talk it through before you invest significant time.
+## Report a problem or suggest something
 
-## Getting set up
+[Open an issue](https://github.com/MajorAbdullah/AniStream/issues/new/choose).
+Say what you did, what you expected, what happened, and your system (Mac or
+Windows, and version). A screenshot helps.
 
-You'll need Rust **1.90 or newer** (edition 2024). Install it via [rustup.rs](https://rustup.rs/).
+## Change the code
+
+1. Fork this repository and clone your fork.
+2. Create a branch: `git checkout -b fix/short-description`.
+3. Install Rust, Node.js and mpv, then run the app:
 
 ```bash
-# Fork on GitHub, then clone your fork
-git clone https://github.com/<your-username>/MovieBox-Tui.git
-cd MovieBox-Tui
-
-# Add the upstream remote to keep in sync
-git remote add upstream https://github.com/mesamirh/MovieBox-Tui.git
-
-# IMPORTANT: Enable our pre-commit hooks to ensure your code formatting and lints pass
-git config core.hooksPath .githooks
-
-# Build and run
-cargo run --release
+cd app && npm install && npm run tauri dev
 ```
 
-To test playback and download features locally, install `mpv` (see [Media Players](docs/players.md)).
+4. Check your change before sending it:
 
-## Project layout
+```bash
+cargo test --workspace
+```
 
-The app is message-driven: user input and background tasks produce `Action` values, which `run.rs` dispatches to `handle_*` modules. When adding behavior, prefer adding a new `Action` variant over blocking the UI thread. Full maps live in [`docs/architecture.md`](docs/architecture.md) and [`docs/modules.md`](docs/modules.md).
+```bash
+cd app && npm run check
+```
 
-- `src/tui/app/`: The application object (`App`). `run.rs` routes every `Action` to a `handle_*` method (`run.rs`, `requests.rs`, `search.rs`, `playback.rs`, `download.rs`, `favorites.rs`, `navigation.rs`, `mode.rs`, `addons.rs`, `keyboard.rs`, `mouse.rs`, `system.rs`, `network.rs`).
-- `src/tui/`: UI state, event loop plumbing, slash commands (`commands.rs`), screens, themes, and widgets.
-- `src/providers/`: HTTP clients for streaming sources (`moviebox`, `fourkhdhub`, `dramachi`, `bdix`), community HTTP addons (`addons/`), and Live TV playlists (`tv/`).
-- `src/service.rs`: Unified headless multi-provider client and engine.
-- `src/proxy.rs`: Local loopback HTTP proxy for authenticated CloudFront and DASH streams.
-- `src/download.rs`: Background multi-segment media downloading.
-- `src/cache.rs`: Local binary MessagePack disk caching.
+5. Push your branch and open a pull request against `main`. Keep it to one
+   change, and say how you tested it.
 
-## Workflow
+`main` is protected: changes go in through a pull request and need the
+maintainer's approval.
 
-1. Create a branch off `main`:
-   ```bash
-   git checkout main
-   git pull upstream main
-   git checkout -b feat/short-description
-   ```
-2. Make your change in small, logical commits.
-3. Push and open a pull request against `main`.
+## Where things are
 
-## Local Checks & Pre-Commit Hook
+| Folder | What is in it |
+|---|---|
+| `app/src` | The interface (Svelte) |
+| `app/src-tauri/src` | The desktop side: player, live TV, updates (Rust) |
+| `src` | The sources and playback core, shared with MovieBox-TUI |
 
-Formatting and linting are enforced automatically: the pre-commit hook (enabled during
-setup with `git config core.hooksPath .githooks`) runs `cargo fmt --check` and
-`cargo clippy --all-targets --locked -- -D warnings` on every commit, and the
-commit is rejected if either fails. You do not need to run them manually before every
-commit, but you should still run the full local/CI parity checks before opening a PR or
-cutting a release.
+Fixes to `src` are often worth sending to
+[MovieBox-TUI](https://github.com/mesamirh/MovieBox-TUI) as well, so both benefit.
 
-If the hook rejects a commit, run `cargo fmt` to auto-fix the formatting, then stage and
-commit again.
+## Help that is wanted
 
-For release readiness, static checks are not enough on their own. Before declaring a
-release production-ready, work through [`docs/release-checklist.md`](docs/release-checklist.md).
+- Testing on Windows
+- An Android and Android TV version
+- Linux packaging
 
-### Guidelines
+## Rules
 
-- Follow idiomatic Rust and standard `rustfmt` defaults. Don't hand-format.
-- Keep the async, message-passing architecture intact.
-- Avoid panics on paths that handle network or user input.
-- Don't add new dependencies without a good reason. Mention it in the PR if you do.
+- Do not add playlists, channel links or copyrighted content to the repository.
+- Do not commit passwords, tokens or keys.
+- Be respectful to other contributors.
 
-## Commit messages
-
-Follow [Conventional Commits](https://www.conventionalcommits.org/). Keep the subject concise and in the imperative mood.
-
-Examples:
-
-- `feat: add support for custom mpv arguments`
-- `fix: prevent panic when clipboard is unavailable`
-- `docs: document /browse categories`
-- `refactor: extract stream resolution into helper`
-
-Common types: `feat`, `fix`, `refactor`, `docs`, `style`, `perf`, `chore`.
-
-## Pull requests
-
-- Keep PRs focused on a single concern. Large PRs mixing unrelated changes may be asked to be split.
-- In your PR description, explain what changed and why. Link related issues (`Closes #12`) and include screenshots or recordings for anything visible in the UI.
-- Never commit `target/`, editor settings, or debug dump files.
-
-## License
-
-By contributing, you agree that your contributions will be dual-licensed under the [MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE) licenses, consistent with the rest of the project.
+By contributing you agree that your work is licensed under MIT or Apache 2.0,
+like the rest of the project.

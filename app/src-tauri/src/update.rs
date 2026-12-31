@@ -11,12 +11,18 @@ const SCRIPT: &str = include_str!("../../../scripts/update-mac.sh");
 
 /// The updater passes this when it builds, since it builds from a temporary copy.
 fn source() -> PathBuf {
-    option_env!("MOVIEBOX_SOURCE_DIR")
-        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."), PathBuf::from)
+    option_env!("MOVIEBOX_SOURCE_DIR").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        PathBuf::from,
+    )
 }
 
 fn cache(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("update");
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("update");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }

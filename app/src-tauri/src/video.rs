@@ -157,7 +157,8 @@ fn attach(window: &tauri::WebviewWindow, layer: &Layer, signal: Arc<Signal>) {
 
     let view = VideoView::alloc(mtm).set_ivars(signal);
     // SAFETY: NSView's designated initializer.
-    let view: Retained<VideoView> = unsafe { msg_send![super(view), initWithFrame: content.bounds()] };
+    let view: Retained<VideoView> =
+        unsafe { msg_send![super(view), initWithFrame: content.bounds()] };
     // Setting the layer first makes the view host it instead of managing its own.
     view.setLayer(Some(&layer.0));
     view.setWantsLayer(true);
@@ -172,9 +173,12 @@ fn attach(window: &tauri::WebviewWindow, layer: &Layer, signal: Arc<Signal>) {
     let safe = content.safeAreaLayoutGuide();
     for constraint in [
         view.topAnchor().constraintEqualToAnchor(&safe.topAnchor()),
-        view.bottomAnchor().constraintEqualToAnchor(&safe.bottomAnchor()),
-        view.leadingAnchor().constraintEqualToAnchor(&safe.leadingAnchor()),
-        view.trailingAnchor().constraintEqualToAnchor(&safe.trailingAnchor()),
+        view.bottomAnchor()
+            .constraintEqualToAnchor(&safe.bottomAnchor()),
+        view.leadingAnchor()
+            .constraintEqualToAnchor(&safe.leadingAnchor()),
+        view.trailingAnchor()
+            .constraintEqualToAnchor(&safe.trailingAnchor()),
     ] {
         constraint.setActive(true);
     }

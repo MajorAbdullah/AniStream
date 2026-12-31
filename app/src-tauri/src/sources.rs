@@ -77,7 +77,9 @@ pub enum Reach {
 /// Asks for what a player asks for. Some servers hand out the first byte and
 /// then refuse the rest, so a file is tried from further in.
 pub async fn reach(source: &PlaybackSource) -> Reach {
-    let Some(client) = client() else { return Reach::Ok };
+    let Some(client) = client() else {
+        return Reach::Ok;
+    };
     let range = if is_dash_url(&source.url) {
         "bytes=0-"
     } else {
@@ -107,7 +109,11 @@ async fn answers(client: &reqwest::Client, link: &Link, agent: Option<&str>) -> 
     let mut response = match request.send().await {
         Ok(response) => response,
         // mpv does not check certificates, so a bad one still plays.
-        Err(error) => return format!("{error:?}").to_ascii_lowercase().contains("certificate"),
+        Err(error) => {
+            return format!("{error:?}")
+                .to_ascii_lowercase()
+                .contains("certificate");
+        }
     };
     // "Too many requests" says nothing about the channel.
     if response.status().as_u16() == 429 {
@@ -166,7 +172,10 @@ pub async fn dead_links(links: Vec<Link>) -> Vec<String> {
 }
 
 async fn inspect_manifest(url: &str, headers: &[(String, String)]) -> Option<Found> {
-    let response = with_headers(client()?.get(url), headers).send().await.ok()?;
+    let response = with_headers(client()?.get(url), headers)
+        .send()
+        .await
+        .ok()?;
     let text = response.error_for_status().ok()?.text().await.ok()?;
     let info = crate::dash::info(&text)?;
     let mut videos: Vec<(u64, Option<u64>)> = Vec::new();
@@ -208,7 +217,10 @@ fn inspect_file(url: &str, headers: &[(String, String)]) -> Option<Found> {
     let out = command.output().ok()?;
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let stream = json.get("streams")?.get(0)?;
-    let class = class(stream.get("width")?.as_u64()?, stream.get("height")?.as_u64()?);
+    let class = class(
+        stream.get("width")?.as_u64()?,
+        stream.get("height")?.as_u64()?,
+    );
     let seconds = json
         .pointer("/format/duration")
         .and_then(|v| v.as_str())
@@ -262,10 +274,7 @@ pub async fn describe(releases: Vec<Release>, is_series: bool) -> Vec<Release> {
         }
     }
     futures::future::join_all(unread.into_values().map(|(u, h)| inspect(u, h))).await;
-    let seen = SEEN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
     relabel(releases, is_series, &seen)
 }
 

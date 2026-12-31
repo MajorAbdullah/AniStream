@@ -93,7 +93,11 @@ async fn main() -> Result<(), String> {
 
     'pages: for page in 1..=pages {
         let (items, _) = catalog::homepage(&service, "2", page).await?;
-        eprintln!("page {page}: {} titles, {} kept so far", items.len(), movies.len());
+        eprintln!(
+            "page {page}: {} titles, {} kept so far",
+            items.len(),
+            movies.len()
+        );
         for item in items {
             if movies.len() >= max {
                 break 'pages;
@@ -160,7 +164,11 @@ async fn main() -> Result<(), String> {
                 "  + {} ({}m){}",
                 item.title,
                 secs / 60,
-                if fourk_id.is_some() { "  [4KHDHub]" } else { "" }
+                if fourk_id.is_some() {
+                    "  [4KHDHub]"
+                } else {
+                    ""
+                }
             );
             movies.push(PoolMovie {
                 provider: ProviderKind::MovieBox,

@@ -299,10 +299,10 @@ fn run(app: &AppHandle, mpv: &Mpv, stop: &AtomicBool, media: &Media) {
             ended: flag("eof-reached"),
             volume: number("volume").unwrap_or(100.0),
             height: match number("height") {
-                Some(height) => crate::sources::class(
-                    number("width").unwrap_or(0.0) as u64,
-                    height as u64,
-                ) as u32,
+                Some(height) => {
+                    crate::sources::class(number("width").unwrap_or(0.0) as u64, height as u64)
+                        as u32
+                }
                 None => 0,
             },
             tracks: mpv

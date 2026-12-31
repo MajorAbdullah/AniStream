@@ -455,7 +455,10 @@ mod tests {
         ];
         // A 1080p standard cut beats a 2160p extended one: the schedule's
         // runtime is the standard cut, so position would be wrong otherwise.
-        assert_eq!(best_release(&releases).unwrap().filename, "Avatar.2009.1080p.mkv");
+        assert_eq!(
+            best_release(&releases).unwrap().filename,
+            "Avatar.2009.1080p.mkv"
+        );
 
         // With no standard cut available it still plays the extended one.
         let only_extended = [release("2160p", 20.0, "Avatar.2009.Extended.2160p.mkv")];
@@ -539,11 +542,7 @@ mod tests {
         assert_eq!(cycle, 6000 + 7200 + 5400 + 8000 + 4 * 60);
         for c in 0..4 {
             let now = p.epoch + c * cycle;
-            let mut ids: Vec<String> = p
-                .upcoming(now, 4)
-                .into_iter()
-                .map(|s| s.movie.id)
-                .collect();
+            let mut ids: Vec<String> = p.upcoming(now, 4).into_iter().map(|s| s.movie.id).collect();
             ids.sort();
             assert_eq!(ids, ["a", "b", "c", "d"], "cycle {c}");
         }
@@ -601,10 +600,7 @@ mod tests {
             parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
             Some(784_111_777)
         );
-        assert_eq!(
-            parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"),
-            Some(0)
-        );
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         // 2024 is a leap year.
         assert_eq!(
             parse_http_date("Fri, 01 Mar 2024 00:00:00 GMT"),

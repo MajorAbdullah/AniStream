@@ -16,7 +16,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Run `moviebox-tui`
+        1. Open AniStream
         2. 
     validations:
       required: true
@@ -25,7 +25,7 @@ body:
     id: context
     attributes:
       label: Relevant logs, errors, or screenshots
-      description: Terminal output, error notices, or screenshots (optional).
+      description: Error messages or screenshots (optional).
     validations:
       required: false
 
@@ -33,7 +33,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Version, OS, and Terminal.
-      placeholder: "v0.1.22, Termux (Android) / macOS Ghostty / Windows Terminal"
+      description: AniStream version and your system.
+      placeholder: "1.0.0, Windows 11 or macOS"
     validations:
       required: true

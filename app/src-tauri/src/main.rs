@@ -2,13 +2,13 @@
 
 mod commands;
 mod dash;
-mod sources;
-mod update;
 mod external;
 mod mpv;
 mod party;
 mod player;
+mod sources;
 mod state;
+mod update;
 #[cfg(target_os = "macos")]
 mod video;
 

@@ -91,8 +91,9 @@ build() {
   for ref in refs/updater/tui refs/updater/app; do
     git -C "$cache/src" merge-base --is-ancestor "$ref" HEAD && continue
     git -C "$cache/src" merge -q --no-ff --no-commit "$ref" >/dev/null 2>&1
-    # The README is this app's own.
-    git -C "$cache/src" checkout -q HEAD -- README.md
+    # The README and the contributor pages are this app's own.
+    git -C "$cache/src" checkout -q HEAD -- README.md CONTRIBUTING.md \
+      .github/ISSUE_TEMPLATE .github/pull_request_template.md
     clashes=$(git -C "$cache/src" diff --name-only --diff-filter=U | tr '\n' ' ')
     if [ -n "$clashes" ]; then
       git -C "$cache/src" merge --abort

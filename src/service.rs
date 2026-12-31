@@ -286,9 +286,7 @@ impl MovieBoxService {
         let mut all_captions = Vec::new();
         let mut seen_urls = std::collections::HashSet::new();
 
-        let primary_fut = self
-            .client
-            .get_ext_captions(subject_id, resource_id);
+        let primary_fut = self.client.get_ext_captions(subject_id, resource_id);
         let mut sibling_futs = Vec::new();
         for sib in sibling_ids.iter().take(3) {
             if !sib.is_empty() && sib != subject_id {

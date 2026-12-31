@@ -5,7 +5,9 @@
       "lib/libmpv-2.dll": "libmpv-2.dll",
       "lib/yt-dlp.exe": "yt-dlp.exe",
       "lib/deno.exe": "deno.exe",
-      "lib/ffprobe.exe": "ffprobe.exe"
+      "lib/ffprobe.exe": "ffprobe.exe",
+      "../../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
+      "../../licenses/GPL-3.0.txt": "GPL-3.0.txt"
     }
   }
 }

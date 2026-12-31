@@ -109,16 +109,24 @@ fn parse(manifest: &str) -> Option<(Vec<Set>, f64)> {
                         let set = sets.last_mut()?;
                         set.representations.push(Representation {
                             id: found.remove("id")?,
-                            bandwidth: found.get("bandwidth").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            bandwidth: found
+                                .get("bandwidth")
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0),
                             width: found.get("width").and_then(|v| v.parse().ok()).unwrap_or(0),
-                            height: found.get("height").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            height: found
+                                .get("height")
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0),
                             template: set.template.clone(),
                         });
                     }
                     name @ ("SegmentTemplate" | "S") => {
                         let set = sets.last_mut()?;
                         let template = match set.representations.last_mut() {
-                            Some(representation) if in_representation => &mut representation.template,
+                            Some(representation) if in_representation => {
+                                &mut representation.template
+                            }
                             _ => &mut set.template,
                         };
                         if name == "S" {
@@ -308,7 +316,13 @@ mod tests {
         let list = edit_list(manifest, "http://127.0.0.1/a.mpd").unwrap();
         assert!(list.contains("c-2.m4s,length=30.000000"));
         assert!(list.ends_with("c-3.m4s,length=1.500000"));
-        assert!(edit_list(&manifest.replace("static", "dynamic"), "http://127.0.0.1/a.mpd").is_none());
+        assert!(
+            edit_list(
+                &manifest.replace("static", "dynamic"),
+                "http://127.0.0.1/a.mpd"
+            )
+            .is_none()
+        );
     }
 
     #[test]

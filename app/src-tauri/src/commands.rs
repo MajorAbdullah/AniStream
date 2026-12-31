@@ -8,8 +8,8 @@ use moviebox_tui::engine::{catalog, downloads, playback, streams};
 use moviebox_tui::favorites::FavoriteItem;
 use moviebox_tui::history::WatchHistoryItem;
 use moviebox_tui::live_movies;
-use moviebox_tui::player::is_dash_url;
 use moviebox_tui::models::BrowseMetrics;
+use moviebox_tui::player::is_dash_url;
 use moviebox_tui::providers::addons::models::InstalledAddon;
 use moviebox_tui::providers::models::{
     CatalogItem, MediaDetails, PlaybackSource, ProviderKind, Release, ResolutionIntent,
@@ -667,10 +667,7 @@ pub struct LiveStream {
 /// The URL is signed per session, so it is resolved here at play time and
 /// never stored in the schedule.
 #[tauri::command]
-pub async fn live_movies_prepare(
-    state: State<'_, AppState>,
-    fallback: bool,
-) -> Result<LiveStream> {
+pub async fn live_movies_prepare(state: State<'_, AppState>, fallback: bool) -> Result<LiveStream> {
     let loaded = live_pool().await?;
     let now = live_movies::corrected(live_movies::local_unix_now(), loaded.skew_secs);
     // Joining a movie with under a minute left is pointless: take the next one.

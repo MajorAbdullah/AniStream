@@ -247,7 +247,12 @@ impl Mpv {
                 EVENT_SHUTDOWN => Event::Shutdown,
                 EVENT_LOG_MESSAGE if !event.data.is_null() => {
                     let log = &*event.data.cast::<RawLog>();
-                    Event::Log(CStr::from_ptr(log.text).to_string_lossy().trim().to_string())
+                    Event::Log(
+                        CStr::from_ptr(log.text)
+                            .to_string_lossy()
+                            .trim()
+                            .to_string(),
+                    )
                 }
                 EVENT_END_FILE if !event.data.is_null() => {
                     let end = &*event.data.cast::<RawEndFile>();
